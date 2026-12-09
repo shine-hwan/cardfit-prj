@@ -1,0 +1,687 @@
+package com.cardfit.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.app.ProgressDialog;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+
+public final class MainActivity extends Activity {
+    private static final int TAB_HOME = 0, TAB_HISTORY = 1, TAB_CARDS = 2, TAB_SETTINGS = 3;
+    private static final int REQUEST_NOTIFICATIONS = 601;
+    private static final int REQUEST_SMS_HISTORY = 602;
+    private int tab = TAB_HOME;
+    private LedgerStore store;
+    private LinearLayout root;
+    private LinearLayout content;
+    private TextView smsStatus;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().setStatusBarColor(Color.rgb(246, 247, 251));
+        getWindow().setNavigationBarColor(Color.WHITE);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        store = new LedgerStore(this); ThresholdNotifier.createChannel(this); render();
+        Intent intent = getIntent();
+        if (intent != null && Intent.ACTION_SEND.equals(intent.getAction())) {
+            String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (shared != null && !shared.trim().isEmpty()) handleSharedText(shared);
+        }
+    }
+
+    @Override protected void onResume() { super.onResume(); if (root != null) { store = new LedgerStore(this); checkCurrentUsageAlerts(); render(); } }
+
+    private void checkCurrentUsageAlerts() {
+        long now = System.currentTimeMillis(); List<LedgerTransaction> items = store.transactions();
+        List<CardAccount> cards = store.cards();
+        for (CardAccount card : cards) ThresholdNotifier.check(this, store, card, 0, CardMath.currentAmount(card, items, now), now);
+        ThresholdNotifier.checkOverall(this, store, 0, totalCardAmount(cards, items, now), now);
+    }
+
+    private long totalCardAmount(List<CardAccount> cards, List<LedgerTransaction> items, long now) {
+        long total = 0; for (CardAccount c : cards) total += CardMath.currentAmount(c, items, now); return total;
+    }
+
+    private void render() {
+        store = new LedgerStore(this);
+        root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Color.WHITE);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            root.setPadding(0, insets.getSystemWindowInsetTop(), 0, insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        setContentView(root);
+        root.requestApplyInsets();
+        root.addView(buildHeader(), new LinearLayout.LayoutParams(-1, dp(62)));
+        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(false); scroll.setClipToPadding(false); scroll.setBackgroundColor(color("#F5F6FA"));
+        content = new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(18), dp(12), dp(18), dp(26));
+        scroll.addView(content); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        if (tab == TAB_HOME) renderHome(); else if (tab == TAB_HISTORY) renderHistory(); else if (tab == TAB_CARDS) renderCards(); else renderSettings();
+        root.addView(buildNavigation(), new LinearLayout.LayoutParams(-1, dp(68)));
+    }
+
+    private View buildHeader() {
+        LinearLayout bar = new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL); bar.setPadding(dp(22), dp(8), dp(18), dp(2));
+        TextView brand = text("card", 22, "#171A2B", true); TextView fit = text("fit", 22, "#6758E0", true);
+        LinearLayout logo = horizontal(); logo.addView(brand); logo.addView(fit); bar.addView(logo, new LinearLayout.LayoutParams(0, -2, 1));
+        Button add = button("＋ 카드 등록", "#EEEAFE", "#6758E0"); add.setOnClickListener(v -> openCardEditor(null));
+        bar.addView(add); return bar;
+    }
+
+    private View buildNavigation() {
+        LinearLayout nav = new LinearLayout(this); nav.setOrientation(LinearLayout.HORIZONTAL); nav.setGravity(Gravity.CENTER); nav.setBackgroundColor(Color.WHITE); nav.setElevation(dp(8));
+        String[] labels = {"홈", "내역", "카드", "설정"}; String[] icons = {"⌂", "▤", "▣", "⚙"};
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i; LinearLayout item = new LinearLayout(this); item.setOrientation(LinearLayout.VERTICAL); item.setGravity(Gravity.CENTER);
+            TextView icon = text(icons[i], 19, tab == i ? "#6758E0" : "#9B9EAD", true); icon.setGravity(Gravity.CENTER);
+            TextView title = text(labels[i], 10, tab == i ? "#6758E0" : "#9B9EAD", tab == i); title.setGravity(Gravity.CENTER);
+            item.addView(icon, new LinearLayout.LayoutParams(-1, -2)); item.addView(title, new LinearLayout.LayoutParams(-1, -2)); item.setOnClickListener(v -> { tab = index; render(); });
+            nav.addView(item, new LinearLayout.LayoutParams(0, -1, 1));
+        }
+        return nav;
+    }
+
+    private void renderHome() {
+        List<CardAccount> cards = store.cards(); List<LedgerTransaction> tx = sortedTransactions();
+        content.addView(text("카드 결제 예정 현황", 20, "#171A2B", true));
+        content.addView(text("각 카드 다음 결제월 기준 · 할부 월 납입액 포함", 11, "#898DA0", false), margin(0, 4, 0, 14));
+
+        long now = System.currentTimeMillis(); long total = totalCardAmount(cards, tx, now); long cardLimitTotal = 0;
+        for (CardAccount c : cards) cardLimitTotal += c.monthlyLimit;
+        long limit = store.globalMonthlyLimit() > 0 ? store.globalMonthlyLimit() : cardLimitTotal;
+        LinearLayout summary = panel("#302750", 22); summary.setOrientation(LinearLayout.VERTICAL); summary.setPadding(dp(19), dp(18), dp(19), dp(18));
+        summary.addView(text("전체 카드 다음 결제 예정액", 12, "#D9D4F4", false));
+        summary.addView(text(CardMath.won(total), 29, Color.WHITE, true), margin(0, 5, 0, 3));
+        summary.addView(text((store.globalMonthlyLimit() > 0 ? "전체 설정 한도 " : "카드별 한도 합계 ") + CardMath.won(limit), 11, "#D9D4F4", false));
+        ProgressBar overall = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); overall.setMax(100);
+        overall.setProgress(CardMath.progress(total, limit)); overall.setProgressTintList(android.content.res.ColorStateList.valueOf(color("#F2BC67")));
+        overall.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x55FFFFFF));
+        summary.addView(overall, margin(0, 14, 0, 7));
+        int pct = CardMath.usagePercent(total, limit);
+        summary.addView(text("전체 한도 사용률 " + pct + "%", 10, "#E5E1F8", false));
+        content.addView(summary, margin(0, 0, 0, 16));
+
+        CardAccount nearest = null; int nearestPct = 0;
+        for (CardAccount c : cards) { int p = CardMath.usagePercent(CardMath.currentAmount(c, tx, now), c.monthlyLimit); if (p > nearestPct) { nearest = c; nearestPct = p; } }
+        if (nearest != null && nearestPct >= 80) {
+            String next = nearestPct >= 100 ? "설정 한도를 넘었어요" : "다음 알림까지 " + CardMath.won(Math.max(0, Math.round(nearest.monthlyLimit * (nearestPct < 90 ? .9 : 1.0)) - CardMath.currentAmount(nearest, tx, System.currentTimeMillis())));
+            LinearLayout alert = panel("#FFF7E9", 15); alert.setOrientation(LinearLayout.VERTICAL); alert.setPadding(dp(15), dp(13), dp(15), dp(13));
+            alert.addView(text("⚡  " + nearest.name + " 사용률 " + nearestPct + "%", 13, "#8F5B18", true));
+            alert.addView(text(next + " · 할부 포함", 11, "#967B56", false), margin(0, 5, 0, 0));
+            content.addView(alert, margin(0, 0, 0, 17));
+        }
+
+        sectionTitle("내 카드", "＋ 추가", () -> openCardEditor(null));
+        if (cards.isEmpty()) emptyCard("등록된 카드가 없어요", "카드를 추가하고 사용한도를 설정해 주세요.", "카드 등록", () -> openCardEditor(null));
+        else for (CardAccount card : cards) content.addView(cardView(card, tx), margin(0, 0, 0, 10));
+
+        int globalPct = CardMath.usagePercent(total, limit);
+        if (store.globalMonthlyLimit() > 0 && globalPct >= 80) {
+            LinearLayout alert = panel("#FFF7E9", 15); alert.setOrientation(LinearLayout.VERTICAL); alert.setPadding(dp(15), dp(13), dp(15), dp(13));
+            alert.addView(text("⚡  전체 결제 한도 " + globalPct + "%", 13, "#8F5B18", true));
+            alert.addView(text("설정한 월 한도 " + CardMath.won(limit) + " 중 " + CardMath.won(total) + " · 할부 포함", 11, "#967B56", false), margin(0, 5, 0, 0));
+            content.addView(alert, margin(0, 0, 0, 17));
+        }
+
+        sectionTitle("최근 내역", "전체 보기", () -> { tab = TAB_HISTORY; render(); });
+        if (tx.isEmpty()) emptyCard("아직 내역이 없어요", "수입·지출을 등록하거나 카드 승인 문자를 연결하세요.", "내역 등록", () -> openTransactionEditor(null));
+        else for (int i = 0; i < Math.min(3, tx.size()); i++) content.addView(transactionView(tx.get(i)), margin(0, 0, 0, 8));
+
+        LinearLayout sms = panel("#ECF8F3", 15); sms.setOrientation(LinearLayout.VERTICAL); sms.setPadding(dp(15), dp(13), dp(15), dp(13));
+        sms.addView(text("문자 승인 자동 등록", 13, "#245F4B", true));
+        sms.addView(text(isListenerEnabled() ? "연결됨 · 새 카드 승인·취소 문자를 자동 등록해요" : "알림 접근을 연결하면 새 카드 승인·취소 문자를 자동 등록해요", 11, "#577467", false), margin(0, 4, 0, 8));
+        Button connect = button(isListenerEnabled() ? "연결 설정 열기" : "문자 알림 연결", "#D8F0E5", "#287D5D");
+        connect.setOnClickListener(v -> openListenerSettings()); sms.addView(connect); content.addView(sms, margin(0, 8, 0, 0));
+    }
+
+    private void renderHistory() {
+        content.addView(text("거래 내역", 20, "#171A2B", true));
+        content.addView(text("메모는 선택 입력이에요 · 할부는 결제월별 납입액으로 반영돼요.", 11, "#898DA0", false), margin(0, 4, 0, 13));
+        LinearLayout actions = horizontal(); Button income = button("＋ 수입 등록", "#E8F6F0", "#2C8D67");
+        Button expense = button("－ 지출 등록", "#6758E0", "#FFFFFF");
+        income.setOnClickListener(v -> openTransactionEditor(null, LedgerTransaction.INCOME));
+        expense.setOnClickListener(v -> openTransactionEditor(null, LedgerTransaction.EXPENSE));
+        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(0, dp(44), 1); actionParams.rightMargin = dp(6); actions.addView(income, actionParams);
+        LinearLayout.LayoutParams expenseParams = new LinearLayout.LayoutParams(0, dp(44), 1); expenseParams.leftMargin = dp(6); actions.addView(expense, expenseParams);
+        content.addView(actions, margin(0, 0, 0, 13));
+        Button importSms = button("▣  월별 문자 내역 불러오기", "#EEEAFE", "#6758E0"); importSms.setOnClickListener(v -> openMonthlySmsImport());
+        content.addView(importSms, margin(0, 0, 0, 12));
+        List<LedgerTransaction> tx = sortedTransactions();
+        if (tx.isEmpty()) emptyCard("내역이 비어 있어요", "수입 또는 지출을 직접 등록할 수 있어요.", "지출 등록", () -> openTransactionEditor(null, LedgerTransaction.EXPENSE));
+        for (LedgerTransaction item : tx) content.addView(transactionView(item), margin(0, 0, 0, 8));
+    }
+
+    private void renderCards() {
+        content.addView(text("카드 및 한도 설정", 20, "#171A2B", true));
+        content.addView(text("카드마다 월 상한, 사용기간, 결제일과 알림 기준을 따로 관리합니다.", 11, "#898DA0", false), margin(0, 4, 0, 15));
+        Button add = button("＋ 카드 등록", "#6758E0", "#FFFFFF"); add.setOnClickListener(v -> openCardEditor(null)); content.addView(add, margin(0, 0, 0, 13));
+        List<CardAccount> cards = store.cards(); List<LedgerTransaction> tx = store.transactions();
+        for (CardAccount card : cards) content.addView(cardView(card, tx), margin(0, 0, 0, 10));
+        if (cards.isEmpty()) emptyCard("카드를 먼저 등록해 주세요", "카드사 이름, 카드별 상한액, 이용기간, 결제일을 입력할 수 있어요.", "카드 등록", () -> openCardEditor(null));
+    }
+
+    private void renderSettings() {
+        content.addView(text("알림 및 문자 연결", 20, "#171A2B", true));
+        content.addView(text("가계부 데이터는 이 기기에 암호화해 보관하며 외부 서버로 보내지 않습니다.", 11, "#898DA0", false), margin(0, 4, 0, 15));
+        LinearLayout overall = panel(Color.WHITE, 17); overall.setOrientation(LinearLayout.VERTICAL); overall.setPadding(dp(16), dp(15), dp(16), dp(15));
+        overall.addView(text("전체 카드 월 결제 한도", 14, "#171A2B", true));
+        overall.addView(text(store.globalMonthlyLimit() > 0 ? CardMath.won(store.globalMonthlyLimit()) + " · 다음 결제 예정액 합산" : "미설정 · 카드별 한도만 적용 중", 11, "#707589", false), margin(0, 5, 0, 10));
+        Button global = button("전체 한도와 알림 기준 설정", "#EEEAFE", "#6758E0"); global.setOnClickListener(v -> openGlobalLimitEditor()); overall.addView(global);
+        content.addView(overall, margin(0, 0, 0, 11));
+        LinearLayout permission = panel(Color.WHITE, 17); permission.setOrientation(LinearLayout.VERTICAL); permission.setPadding(dp(16), dp(15), dp(16), dp(15));
+        permission.addView(text("문자 승인 자동 등록", 14, "#171A2B", true));
+        permission.addView(text(isListenerEnabled() ? "켜짐 · 새 카드 승인·취소 문자를 등록합니다. 금액 인식 실패 건도 확인용 내역으로 저장합니다." : "꺼짐 · 문자 앱 알림 접근을 허용하면 새 카드 승인·취소 문자를 자동 등록합니다.", 11, "#707589", false), margin(0, 6, 0, 11));
+        Button link = button(isListenerEnabled() ? "문자 알림 접근 설정" : "알림 접근 허용하기", "#EEEAFE", "#6758E0");
+        link.setOnClickListener(v -> openListenerSettings()); permission.addView(link); content.addView(permission, margin(0, 0, 0, 11));
+
+        LinearLayout historyImport = panel(Color.WHITE, 17); historyImport.setOrientation(LinearLayout.VERTICAL); historyImport.setPadding(dp(16), dp(15), dp(16), dp(15));
+        historyImport.addView(text("월별 문자 내역 가져오기", 14, "#171A2B", true));
+        historyImport.addView(text("선택한 달의 문자함에서 카드 승인·취소 문자를 찾아 거래로 추가합니다. 문자는 기기 안에서만 처리합니다.", 11, "#707589", false), margin(0, 6, 0, 11));
+        Button importHistory = button("월과 가져올 내역 선택", "#EEEAFE", "#6758E0"); importHistory.setOnClickListener(v -> openMonthlySmsImport()); historyImport.addView(importHistory);
+        content.addView(historyImport, margin(0, 0, 0, 11));
+
+        LinearLayout notification = panel(Color.WHITE, 17); notification.setOrientation(LinearLayout.VERTICAL); notification.setPadding(dp(16), dp(15), dp(16), dp(15));
+        notification.addView(text("한도 도달 알림", 14, "#171A2B", true));
+        notification.addView(text("카드별 80% · 90% · 100% 도달 시 알림을 표시합니다. 카드 설정에서 기준별로 끌 수 있어요.", 11, "#707589", false), margin(0, 6, 0, 11));
+        Button notif = button(notificationsEnabled() ? "알림 권한 켜짐" : "기기 알림 허용하기", "#F1F2F7", "#5F6378");
+        notif.setOnClickListener(v -> requestNotifications()); notification.addView(notif); content.addView(notification, margin(0, 0, 0, 11));
+
+        LinearLayout share = panel(Color.WHITE, 17); share.setOrientation(LinearLayout.VERTICAL); share.setPadding(dp(16), dp(15), dp(16), dp(15));
+        share.addView(text("문자 자동 등록을 쓸 수 없는 경우", 14, "#171A2B", true));
+        share.addView(text("문자 앱에서 카드 승인 문자를 ‘공유 → 카드핏’으로 보내면 직접 확인해 저장할 수 있습니다. 거래 금액과 카드가 맞는지 등록 후 확인해 주세요.", 11, "#707589", false), margin(0, 6, 0, 0));
+        content.addView(share, margin(0, 0, 0, 11));
+        if (!store.loadError().isEmpty()) { TextView error = text(store.loadError(), 11, "#B64B4B", false); content.addView(error, margin(0, 8, 0, 0)); }
+    }
+
+    private View cardView(CardAccount c, List<LedgerTransaction> tx) {
+        long now = System.currentTimeMillis(), amount = CardMath.currentAmount(c, tx, now);
+        int pct = CardMath.usagePercent(amount, c.monthlyLimit);
+        LinearLayout box = panel(Color.WHITE, 17); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(15), dp(14), dp(15), dp(13));
+        LinearLayout top = horizontal(); TextView badge = text(shortIssuer(c.issuer), 10, Color.WHITE, true); badge.setGravity(Gravity.CENTER);
+        badge.setBackground(round(c.issuer.toLowerCase().contains("현대") ? "#EE7652" : "#685BDD", 10));
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(dp(37), dp(36)); bp.rightMargin = dp(10); top.addView(badge, bp);
+        LinearLayout nameCol = new LinearLayout(this); nameCol.setOrientation(LinearLayout.VERTICAL); nameCol.addView(text(c.name, 13, "#171A2B", true));
+        nameCol.addView(text(c.issuer + (c.lastFour.isEmpty() ? "" : " · 끝 " + c.lastFour), 10, "#898DA0", false), margin(0, 3, 0, 0));
+        top.addView(nameCol, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView date = text("결제 " + CardMath.paymentDateLabel(c, now), 10, "#685BDD", true); date.setGravity(Gravity.CENTER);
+        date.setPadding(dp(8), dp(5), dp(8), dp(5)); date.setBackground(round("#F1EEFF", 18)); top.addView(date);
+        box.addView(top);
+        LinearLayout nums = horizontal(); nums.setGravity(Gravity.CENTER_VERTICAL); nums.setPadding(0, dp(12), 0, dp(2));
+        nums.addView(text(CardMath.won(amount), 17, "#171A2B", true), new LinearLayout.LayoutParams(0, -2, 1));
+        nums.addView(text("/ " + CardMath.won(c.monthlyLimit) + " · " + pct + "%", 10, pct >= 90 ? "#D58035" : "#777B8D", pct >= 90)); box.addView(nums);
+        ProgressBar meter = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); meter.setMax(100); meter.setProgress(pct);
+        meter.setProgressTintList(android.content.res.ColorStateList.valueOf(color(pct >= 100 ? "#E66D78" : pct >= 80 ? "#F1A64E" : "#6758E0")));
+        meter.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(color("#EEF0F5")));
+        box.addView(meter, margin(0, 5, 0, 7));
+        box.addView(text("이번 달 사용 기간 " + CardMath.periodLabel(c, now) + "  ·  다음 달 " + c.paymentDay + "일 결제", 10, "#777B8D", false));
+        long installment = activeInstallmentTotal(c, tx, now);
+        box.addView(text("알림 " + thresholdsLabel(c) + "  ·  할부 월 납입액 " + CardMath.won(installment) + " 포함", 10, "#777B8D", false), margin(0, 4, 0, 0));
+        box.setOnClickListener(v -> openCardEditor(c)); return box;
+    }
+
+    private long activeInstallmentTotal(CardAccount c, List<LedgerTransaction> tx, long now) {
+        long sum = 0; java.util.Calendar target = CardMath.paymentMonthForNow(c, now);
+        for (LedgerTransaction t : tx) if (t.cardId.equals(c.id) && t.amount > 0 && t.installmentMonths > 1) {
+            java.util.Calendar bought = CardMath.paymentMonthForTransaction(t.dateMillis, c); int offset = CardMath.monthDistance(bought, target);
+            if (offset >= 0 && offset < t.installmentMonths) sum += CardMath.installmentPart(t.amount, t.installmentMonths, offset);
+        }
+        return sum;
+    }
+
+    private String thresholdsLabel(CardAccount c) {
+        ArrayList<String> s = new ArrayList<>(); if (c.alert80) s.add("80%"); if (c.alert90) s.add("90%"); if (c.alert100) s.add("100%");
+        return s.isEmpty() ? "끔" : android.text.TextUtils.join(" · ", s);
+    }
+
+    private View transactionView(LedgerTransaction t) {
+        CardAccount card = store.card(t.cardId);
+        String cardLabel = card != null ? card.name : ("문자 자동".equals(t.source) ? "카드 확인 필요" : "현금 / 계좌");
+        String installment = "";
+        if (LedgerTransaction.EXPENSE.equals(t.kind) && t.installmentMonths > 1 && card != null) {
+            int i = CardMath.installmentIndex(card, t, System.currentTimeMillis());
+            if (i > t.installmentMonths) installment = " · 할부 " + t.installmentMonths + "개월 · 납부 완료";
+            else if (i >= 1) {
+                long part = CardMath.installmentPart(t.amount, t.installmentMonths, i - 1);
+                installment = " · 할부 " + i + "/" + t.installmentMonths + "회 · 이번 결제 " + CardMath.won(part);
+            } else installment = " · 할부 " + t.installmentMonths + "개월";
+        }
+        LinearLayout row = panel(Color.WHITE, 15); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        TextView icon = text(LedgerTransaction.INCOME.equals(t.kind) ? "↑" : (t.source.equals("문자 자동") ? "✉" : "₩"), 15,
+                LedgerTransaction.INCOME.equals(t.kind) ? "#2C8D67" : "#685BDD", true); icon.setGravity(Gravity.CENTER); icon.setBackground(round("#F1EEFF", 11));
+        LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(36), dp(36)); ip.rightMargin = dp(10); row.addView(icon, ip);
+        LinearLayout middle = new LinearLayout(this); middle.setOrientation(LinearLayout.VERTICAL); middle.addView(text(t.merchant, 12, "#171A2B", true));
+        String detail = t.memo == null ? "" : t.memo;
+        if (t.amount == 0 && "문자 자동".equals(t.source)) detail = "금액 확인 필요 · " + detail;
+        if (detail.length() > 55) detail = detail.substring(0, 55) + "…";
+        middle.addView(text(CardMath.dateTime(t.dateMillis) + " · " + cardLabel + (detail.isEmpty() ? "" : " · " + detail) + installment, 9, "#898DA0", false), margin(0, 4, 0, 0));
+        row.addView(middle, new LinearLayout.LayoutParams(0, -2, 1));
+        boolean positive = LedgerTransaction.INCOME.equals(t.kind) || t.amount < 0;
+        String amountLabel = t.amount == 0 && "문자 자동".equals(t.source) ? "확인 필요" : (positive ? "+" : "−") + CardMath.won(Math.abs(t.amount));
+        row.addView(text(amountLabel, 11, t.amount == 0 ? "#D58035" : positive ? "#3A9D78" : "#171A2B", true));
+        row.setOnClickListener(v -> openTransactionEditor(t)); return row;
+    }
+
+    private List<LedgerTransaction> sortedTransactions() {
+        ArrayList<LedgerTransaction> list = new ArrayList<>(store.transactions());
+        Collections.sort(list, (a, b) -> Long.compare(b.dateMillis, a.dateMillis)); return list;
+    }
+
+    private void sectionTitle(String title, String action, Runnable click) {
+        LinearLayout row = horizontal(); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(2), dp(1), 0, dp(9));
+        row.addView(text(title, 15, "#171A2B", true), new LinearLayout.LayoutParams(0, -2, 1));
+        Button btn = button(action, "#F0EEFD", "#6758E0"); btn.setOnClickListener(v -> click.run()); row.addView(btn); content.addView(row);
+    }
+
+    private void emptyCard(String title, String subtitle, String action, Runnable click) {
+        LinearLayout box = panel(Color.WHITE, 16); box.setOrientation(LinearLayout.VERTICAL); box.setGravity(Gravity.CENTER); box.setPadding(dp(18), dp(20), dp(18), dp(18));
+        box.addView(text(title, 13, "#303348", true)); box.addView(text(subtitle, 10, "#898DA0", false), margin(0, 5, 0, 10));
+        Button btn = button(action, "#6758E0", "#FFFFFF"); btn.setOnClickListener(v -> click.run()); box.addView(btn); content.addView(box, margin(0, 0, 0, 13));
+    }
+
+    private void openCardEditor(CardAccount existing) {
+        final CardAccount card = existing == null ? new CardAccount() : copy(existing);
+        LinearLayout form = form();
+        EditText issuer = field("카드사 (예: KB국민, 신한, 현대)", card.issuer, InputType.TYPE_CLASS_TEXT);
+        EditText name = field("카드 이름", card.name, InputType.TYPE_CLASS_TEXT);
+        EditText last4 = field("카드 번호 끝 4자리 (선택)", card.lastFour, InputType.TYPE_CLASS_NUMBER); last4.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4)});
+        EditText smsSender = field("승인 문자 발신번호 (선택, 예: 1588-1234)", card.smsSender, InputType.TYPE_CLASS_PHONE);
+        EditText limit = field("월 상한액 (원)", card.monthlyLimit > 0 ? String.valueOf(card.monthlyLimit) : "", InputType.TYPE_CLASS_NUMBER);
+        EditText payment = field("매월 결제일 (1–31)", String.valueOf(card.paymentDay), InputType.TYPE_CLASS_NUMBER);
+        CheckBox a80 = check("80% 도달 알림", card.alert80), a90 = check("90% 도달 알림", card.alert90), a100 = check("100% 도달 알림", card.alert100);
+        addField(form, "카드사", issuer); addField(form, "카드 별칭", name); addField(form, "문자 매칭용 끝 4자리", last4);
+        addField(form, "승인 문자 발신번호", smsSender);
+        addField(form, "카드별 월 결제 한도", limit);
+        form.addView(text("사용액은 매월 1일~말일로 집계하고, 다음 달 결제일에 결제하는 기준입니다.", 10, "#707589", false), margin(0, 7, 0, 3));
+        addField(form, "매월 결제일 (다음 달)", payment);
+        form.addView(text("한도 알림 기준", 12, "#44485C", true), margin(0, 7, 0, 2)); form.addView(a80); form.addView(a90); form.addView(a100);
+        ScrollView sc = new ScrollView(this); sc.addView(form); sc.setFillViewport(true);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(existing == null ? "카드 등록" : "카드 설정")
+                .setView(sc).setNegativeButton("취소", null).setPositiveButton("저장", null)
+                .setNeutralButton(existing == null ? null : "삭제", null).create();
+        dialog.setOnShowListener(v -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
+                try {
+                    card.issuer = value(issuer); card.name = value(name); card.lastFour = value(last4); card.smsSender = value(smsSender);
+                    if (card.issuer.isEmpty() || card.name.isEmpty()) throw new IllegalArgumentException("카드사와 카드 이름을 입력해 주세요.");
+                    if (!card.lastFour.isEmpty() && card.lastFour.length() != 4) throw new IllegalArgumentException("카드 번호는 끝 4자리를 입력해 주세요.");
+                    card.monthlyLimit = Long.parseLong(value(limit).replace(",", "")); if (card.monthlyLimit <= 0) throw new IllegalArgumentException("월 상한액은 1원 이상이어야 해요.");
+                    card.periodStartDay = 1; card.periodEndDay = 31; card.paymentDay = day(payment, "다음 달 결제일");
+                    card.alert80 = a80.isChecked(); card.alert90 = a90.isChecked(); card.alert100 = a100.isChecked();
+                    if (!store.saveCard(card)) throw new IllegalArgumentException("저장에 실패했어요.");
+                    dialog.dismiss(); checkCurrentUsageAlerts(); render(); toast("카드 설정을 저장했어요.");
+                } catch (Exception e) { toast(e.getMessage() == null ? "입력한 내용을 확인해 주세요." : e.getMessage()); }
+            });
+            if (existing != null) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(x -> new AlertDialog.Builder(this)
+                    .setTitle("카드를 삭제할까요?").setMessage("이 카드에 연결된 거래 내역도 함께 삭제됩니다.")
+                    .setNegativeButton("취소", null).setPositiveButton("삭제", (d, w) -> { store.deleteCard(card.id); dialog.dismiss(); render(); }).show());
+        });
+        dialog.show();
+    }
+
+    private void openGlobalLimitEditor() {
+        LinearLayout form = form();
+        EditText limit = field("전체 카드 월 결제 한도 (0 또는 공란은 끔)", store.globalMonthlyLimit() > 0 ? String.valueOf(store.globalMonthlyLimit()) : "", InputType.TYPE_CLASS_NUMBER);
+        CheckBox a80 = check("전체 80% 알림", store.globalAlert80()), a90 = check("전체 90% 알림", store.globalAlert90()), a100 = check("전체 100% 알림", store.globalAlert100());
+        form.addView(text("카드별 다음 결제 예정액을 합산해 적용합니다. 할부 월 납입액도 포함됩니다.", 11, "#707589", false), margin(0, 0, 0, 9));
+        addField(form, "전체 월 한도", limit); form.addView(a80); form.addView(a90); form.addView(a100);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("전체 월 결제 한도")
+                .setView(form).setNegativeButton("취소", null).setPositiveButton("저장", null).create();
+        dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
+            try {
+                String raw = value(limit).replace(",", ""); long amount = raw.isEmpty() ? 0 : Long.parseLong(raw);
+                if (amount < 0) throw new IllegalArgumentException("한도는 0원 이상 입력해 주세요.");
+                if (!store.saveGlobalLimit(amount, a80.isChecked(), a90.isChecked(), a100.isChecked())) throw new IllegalArgumentException("한도를 저장하지 못했습니다.");
+                dialog.dismiss(); checkCurrentUsageAlerts(); render(); toast(amount == 0 ? "전체 결제 한도를 껐어요." : "전체 결제 한도를 저장했어요.");
+            } catch (Exception e) { toast(e.getMessage() == null ? "한도 금액을 확인해 주세요." : e.getMessage()); }
+        }));
+        dialog.show();
+    }
+
+    private void openTransactionEditor(LedgerTransaction existing) { openTransactionEditor(existing, LedgerTransaction.EXPENSE, null); }
+
+    private void openTransactionEditor(LedgerTransaction existing, String initialKind) { openTransactionEditor(existing, initialKind, null); }
+
+    private void openTransactionEditor(LedgerTransaction existing, String initialKind, Runnable onDismiss) {
+        openTransactionEditor(existing, initialKind, onDismiss, existing == null);
+    }
+
+    private void openTransactionEditor(LedgerTransaction existing, String initialKind, Runnable onDismiss, boolean createNew) {
+        List<CardAccount> cards = store.cards();
+        LedgerTransaction tx = existing == null ? new LedgerTransaction() : copy(existing);
+        if (createNew && existing == null) tx.kind = initialKind;
+        LinearLayout form = form();
+        ArrayList<String> kinds = new ArrayList<>(); kinds.add("지출"); kinds.add("수입");
+        Spinner kindSpinner = new Spinner(this); ArrayAdapter<String> kindAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, kinds);
+        kindAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item); kindSpinner.setAdapter(kindAdapter);
+        kindSpinner.setSelection(LedgerTransaction.INCOME.equals(tx.kind) ? 1 : 0);
+        EditText merchant = field("내역 이름", tx.merchant.equals("카드 결제") ? "" : tx.merchant, InputType.TYPE_CLASS_TEXT);
+        EditText amount = field("금액 (원)", tx.amount == 0 ? "" : String.valueOf(Math.abs(tx.amount)), InputType.TYPE_CLASS_NUMBER);
+        EditText memo = field("메모 (선택)", tx.memo, InputType.TYPE_CLASS_TEXT);
+        EditText installment = field("카드 할부 개월 수 (일시불은 1)", String.valueOf(tx.installmentMonths), InputType.TYPE_CLASS_NUMBER);
+        ArrayList<String> choices = new ArrayList<>(); choices.add("현금 / 계좌");
+        for (CardAccount c : cards) choices.add(c.name + (c.lastFour.isEmpty() ? "" : " · 끝 " + c.lastFour));
+        Spinner cardSpinner = new Spinner(this); ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, choices);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item); cardSpinner.setAdapter(adapter);
+        int selected = 0; for (int i = 0; i < cards.size(); i++) if (cards.get(i).id.equals(tx.cardId)) selected = i + 1; cardSpinner.setSelection(selected);
+        Button dateButton = button(CardMath.dateTime(tx.dateMillis), "#F1F2F7", "#555A70"); final long[] date = {tx.dateMillis};
+        dateButton.setOnClickListener(v -> { Calendar cal = Calendar.getInstance(); cal.setTimeInMillis(date[0]); new DatePickerDialog(this, (picker, year, monthNumber, dayNumber) -> {
+            cal.set(year, monthNumber, dayNumber); date[0] = cal.getTimeInMillis(); dateButton.setText(CardMath.dateTime(date[0]));
+        }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show(); });
+        addField(form, "유형", kindSpinner); addField(form, "내역 이름", merchant); addField(form, "금액", amount); addField(form, "메모 (선택)", memo);
+        addField(form, "결제 수단 / 카드", cardSpinner); addField(form, "할부 개월", installment); addField(form, "거래 날짜", dateButton);
+        kindSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                boolean expense = position == 0; cardSpinner.setEnabled(expense); installment.setEnabled(expense);
+                if (!expense) { cardSpinner.setSelection(0); installment.setText("1"); }
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+        });
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(createNew ? "수입 / 지출 등록" : "내역 수정")
+                .setView(form).setNegativeButton("취소", null).setPositiveButton("저장", null)
+                .setNeutralButton(createNew ? null : "삭제", null).create();
+        dialog.setOnShowListener(v -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
+                try {
+                    boolean incomeKind = kindSpinner.getSelectedItemPosition() == 1;
+                    String title = value(merchant), note = value(memo);
+                    if (title.isEmpty()) throw new IllegalArgumentException("내역 이름을 입력해 주세요.");
+                    long entered = Long.parseLong(value(amount).replace(",", "")); if (entered <= 0) throw new IllegalArgumentException("금액은 1원 이상 입력해 주세요.");
+                    int pos = incomeKind ? 0 : cardSpinner.getSelectedItemPosition();
+                    if (pos > 0 && pos > cards.size()) throw new IllegalArgumentException("사용 카드를 다시 선택해 주세요.");
+                    int months = pos == 0 ? 1 : Integer.parseInt(value(installment));
+                    if (months < 1 || months > 60) throw new IllegalArgumentException("할부 개월은 1–60 사이로 입력해 주세요.");
+                    List<CardAccount> beforeCards = store.cards(); List<LedgerTransaction> beforeTransactions = store.transactions(); long now = System.currentTimeMillis();
+                    long oldOverall = totalCardAmount(beforeCards, beforeTransactions, now);
+                    java.util.HashMap<String, Long> oldAmounts = new java.util.HashMap<>();
+                    for (CardAccount c : beforeCards) oldAmounts.put(c.id, CardMath.currentAmount(c, beforeTransactions, now));
+                    boolean wasRefund = tx.amount < 0;
+                    tx.kind = incomeKind ? LedgerTransaction.INCOME : LedgerTransaction.EXPENSE;
+                    tx.merchant = title; tx.memo = note; tx.amount = incomeKind ? entered : (wasRefund ? -entered : entered);
+                    tx.cardId = pos == 0 ? "" : cards.get(pos - 1).id; tx.dateMillis = date[0]; tx.installmentMonths = months;
+                    if (createNew && !"문자 공유".equals(tx.source)) tx.source = "수동";
+                    boolean saved = createNew ? store.addTransaction(tx) : store.updateTransaction(tx);
+                    if (!saved) throw new IllegalArgumentException("거래를 저장하지 못했습니다.");
+                    LedgerStore updated = new LedgerStore(this); List<CardAccount> afterCards = updated.cards(); List<LedgerTransaction> afterTransactions = updated.transactions();
+                    for (CardAccount c : afterCards) ThresholdNotifier.check(this, updated, c, oldAmounts.getOrDefault(c.id, 0L),
+                            CardMath.currentAmount(c, afterTransactions, now), now);
+                    ThresholdNotifier.checkOverall(this, updated, oldOverall, totalCardAmount(afterCards, afterTransactions, now), now);
+                    dialog.dismiss(); render(); toast(incomeKind ? "수입을 저장했어요." : "지출을 저장했어요.");
+                } catch (Exception e) { toast(e.getMessage() == null ? "입력값을 확인해 주세요." : e.getMessage()); }
+            });
+            if (!createNew) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(x -> new AlertDialog.Builder(this)
+                    .setTitle("내역을 삭제할까요?").setMessage("삭제한 내역은 합계와 한도 계산에서 빠집니다.")
+                    .setNegativeButton("취소", null).setPositiveButton("삭제", (d, w) -> { store.deleteTransaction(tx.id); dialog.dismiss(); render(); }).show());
+        });
+        if (onDismiss != null) dialog.setOnDismissListener(v -> onDismiss.run());
+        dialog.show();
+    }
+
+    private void handleSharedText(String raw) {
+        String title = ""; LedgerTransaction parsed = BankNoticeParser.parse("shared-text", title, raw, System.currentTimeMillis());
+        if (parsed == null) { toast("승인 금액이 포함된 카드 문자를 찾지 못했어요. 직접 입력해 주세요."); tab = TAB_HISTORY; render(); return; }
+        parsed.source = "문자 공유";
+        List<CardAccount> cards = store.cards(); if (cards.size() == 1) parsed.cardId = cards.get(0).id;
+        toast("문자 내용을 확인하고 카드와 할부 개월을 지정해 주세요."); openTransactionEditor(parsed);
+    }
+
+    private void openListenerSettings() {
+        try { startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }
+        catch (Exception e) { toast("기기 설정에서 ‘알림 접근’을 열어 카드핏을 허용해 주세요."); }
+    }
+
+    private void openMonthlySmsImport() {
+        if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this).setTitle("문자 내역 접근")
+                    .setMessage("선택한 달의 받은 문자 전체를 목록에 표시합니다. 사용자가 선택한 문자만 거래로 등록하며, 본문은 이 기기에서만 처리합니다. 문자 읽기 권한을 허용할까요?")
+                    .setNegativeButton("취소", null)
+                    .setPositiveButton("권한 허용", (d, w) -> requestPermissions(new String[]{Manifest.permission.READ_SMS}, REQUEST_SMS_HISTORY)).show();
+            return;
+        }
+        pickSmsImportMonth();
+    }
+
+    private void pickSmsImportMonth() {
+        Calendar now = Calendar.getInstance();
+        new DatePickerDialog(this, (picker, year, month, day) -> loadSmsForMonth(year, month),
+                now.get(Calendar.YEAR), now.get(Calendar.MONTH), 1).show();
+    }
+
+    private static final class SmsImportCandidate {
+        final LedgerTransaction transaction;
+        final String address;
+        final String body;
+        final boolean parsed;
+        SmsImportCandidate(LedgerTransaction transaction, String address, String body, boolean parsed) {
+            this.transaction = transaction; this.address = address == null ? "" : address;
+            this.body = body == null ? "" : body; this.parsed = parsed;
+        }
+    }
+
+    private void loadSmsForMonth(int year, int month) {
+        Calendar start = Calendar.getInstance(); start.clear(); start.set(year, month, 1);
+        Calendar end = (Calendar) start.clone(); end.add(Calendar.MONTH, 1);
+        ArrayList<SmsImportCandidate> candidates = new ArrayList<>();
+        List<CardAccount> registeredCards = store.cards();
+        int[] scanned = {0};
+        String[] columns = {"_id", "address", "body", "date"};
+        try (Cursor cursor = getContentResolver().query(android.provider.Telephony.Sms.Inbox.CONTENT_URI, columns,
+                "date >= ? AND date < ?", new String[]{String.valueOf(start.getTimeInMillis()), String.valueOf(end.getTimeInMillis())}, "date DESC")) {
+            if (cursor != null) while (cursor.moveToNext()) {
+                scanned[0]++;
+                String id = cursor.getString(0), address = cursor.getString(1), body = cursor.getString(2); long date = cursor.getLong(3);
+                if (!isApprovalSmsCandidate(address, body)) continue;
+                CardAccount matched = CardMatcher.match(registeredCards, address, body, true);
+                LedgerTransaction transaction = BankNoticeParser.parseHistory(address, body, date, matched != null);
+                boolean parsed = transaction != null;
+                if (transaction == null) {
+                    transaction = new LedgerTransaction(); transaction.kind = LedgerTransaction.EXPENSE;
+                    transaction.amount = 0; transaction.dateMillis = date; transaction.merchant = address; transaction.memo = "";
+                }
+                transaction.source = "문자 내역 가져오기"; transaction.memo = "문자 승인 자동 등록"; transaction.fingerprint = "sms-history:" + id;
+                transaction.cardId = matched == null ? "" : matched.id;
+                candidates.add(new SmsImportCandidate(transaction, address, body, parsed));
+            }
+        } catch (SecurityException e) {
+            toast("문자함 접근 권한을 사용할 수 없어요. 설치 출처 또는 기기 정책에서 제한했는지 확인해 주세요."); return;
+        } catch (Exception e) { toast("문자 내역을 읽지 못했어요."); return; }
+        if (candidates.isEmpty()) {
+            String reason = scanned[0] == 0
+                    ? "선택한 달의 받은 문자가 0건입니다. 월 선택과 문자 읽기 권한을 확인해 주세요."
+                    : "선택한 달의 받은 문자 " + scanned[0] + "건에서 승인/취소 문구가 있는 문자를 찾지 못했습니다. 카드 문자함과 선택한 월을 확인해 주세요.";
+            new AlertDialog.Builder(this).setTitle(year + "년 " + (month + 1) + "월 가져오기 결과").setMessage(reason)
+                    .setPositiveButton("확인", null).show(); return;
+        }
+        boolean needsFx = false; for (SmsImportCandidate candidate : candidates) if (candidate.parsed && "USD".equals(candidate.transaction.foreignCurrency) && candidate.transaction.amount == 0) needsFx = true;
+        if (needsFx) {
+            ProgressDialog progress = new ProgressDialog(this); progress.setMessage("승인일 기준 USD/KRW 환율을 조회하고 있어요."); progress.setCancelable(false); progress.show();
+            new Thread(() -> {
+                TreeMap<String, Double> rates = null; String error = "";
+                try { rates = FxRateRepository.usdKrwForMonth(year, month); } catch (Exception e) { error = e.getMessage() == null ? "환율 조회 실패" : e.getMessage(); }
+                final TreeMap<String, Double> foundRates = rates; final String rateError = error;
+                runOnUiThread(() -> {
+                    progress.dismiss();
+                    if (foundRates != null) applyUsdRates(candidates, foundRates);
+                    showSmsCandidates(year, month, candidates, scanned[0], rateError);
+                });
+            }).start();
+        } else showSmsCandidates(year, month, candidates, scanned[0], "");
+    }
+
+    private boolean isApprovalSmsCandidate(String sender, String body) {
+        return BankNoticeParser.isCardApprovalOrCancellation(sender, body);
+    }
+
+    private void applyUsdRates(List<SmsImportCandidate> candidates, TreeMap<String, Double> rates) {
+        for (SmsImportCandidate candidate : candidates) {
+            FxRateRepository.applyUsdKrw(candidate.transaction, rates);
+        }
+    }
+
+    private void showSmsCandidates(int year, int month, ArrayList<SmsImportCandidate> candidates, int scanned, String rateError) {
+        String[] labels = new String[candidates.size()]; boolean[] checked = new boolean[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            SmsImportCandidate item = candidates.get(i); LedgerTransaction t = item.transaction; CardAccount card = store.card(t.cardId);
+            String dateLabel = new SimpleDateFormat("M/d HH:mm", Locale.KOREA).format(new java.util.Date(t.dateMillis));
+            String raw = item.body.replaceAll("\\s+", " ").trim(); if (raw.length() > 100) raw = raw.substring(0, 100) + "…";
+            if (!item.parsed) {
+                labels[i] = dateLabel + " · " + item.address + " · 직접 확인 필요\n" + raw;
+                checked[i] = false;
+                continue;
+            }
+            String amountLabel = t.amount == 0 && "USD".equals(t.foreignCurrency) ? String.format(Locale.KOREA, "USD %.2f · 환율 확인 필요", t.foreignAmount) : CardMath.won(Math.abs(t.amount));
+            String fxLabel = t.fxRate > 0 ? String.format(Locale.KOREA, " · USD %.2f × %.2f (%s)", Math.abs(t.foreignAmount), t.fxRate, t.fxRateDate) : "";
+            labels[i] = dateLabel + " · " + t.merchant + " · " + amountLabel + fxLabel
+                    + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : "") + (card == null ? " · 카드 미분류" : " · " + card.name) + "\n" + raw;
+            checked[i] = false;
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(year + "년 " + (month + 1) + "월 문자 " + candidates.size() + "건 선택")
+                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton("취소", null).setPositiveButton("선택 내역 가져오기", (d, w) -> {
+                    int selectedCount = 0; for (boolean selected : checked) if (selected) selectedCount++;
+                    if (selectedCount == 0) { toast("가져올 문자를 먼저 선택해 주세요."); return; }
+                    long now = System.currentTimeMillis(); List<CardAccount> beforeCards = store.cards(); List<LedgerTransaction> beforeTx = store.transactions();
+                    long oldOverall = totalCardAmount(beforeCards, beforeTx, now); java.util.HashMap<String, Long> oldAmounts = new java.util.HashMap<>();
+                    for (CardAccount card : beforeCards) oldAmounts.put(card.id, CardMath.currentAmount(card, beforeTx, now));
+                    int imported = 0, duplicates = 0, missingRate = 0, saveFailed = 0; ArrayList<SmsImportCandidate> manual = new ArrayList<>();
+                    for (int i = 0; i < candidates.size(); i++) if (checked[i]) {
+                        SmsImportCandidate item = candidates.get(i); LedgerTransaction candidate = item.transaction;
+                        if (!item.parsed || (candidate.cardId.isEmpty() && !store.cards().isEmpty())) { manual.add(item); continue; }
+                        if (candidate.amount == 0) { missingRate++; continue; }
+                        if (alreadyImported(candidate, store.transactions())) { duplicates++; continue; }
+                        if (store.addTransaction(candidate)) imported++; else saveFailed++;
+                    }
+                    LedgerStore updated = new LedgerStore(this); List<LedgerTransaction> afterTx = updated.transactions();
+                    for (CardAccount card : updated.cards()) ThresholdNotifier.check(this, updated, card, oldAmounts.getOrDefault(card.id, 0L), CardMath.currentAmount(card, afterTx, now), now);
+                    ThresholdNotifier.checkOverall(this, updated, oldOverall, totalCardAmount(updated.cards(), afterTx, now), now);
+                    render();
+                    String summary = "선택 " + selectedCount + "건 · 자동 등록 " + imported + "건" + (manual.size() > 0 ? " · 직접 입력 필요 " + manual.size() + "건" : "") + (duplicates > 0 ? " · 중복 " + duplicates + "건" : "") + (missingRate > 0 ? " · 환율 확인 필요 " + missingRate + "건" : "") + (saveFailed > 0 ? " · 저장 실패 " + saveFailed + "건" : "");
+                    toast(summary);
+                    if (!manual.isEmpty()) editManualSmsCandidates(manual, 0);
+                });
+        builder.create().show();
+    }
+
+    private void editManualSmsCandidates(ArrayList<SmsImportCandidate> items, int index) {
+        if (index >= items.size()) { render(); return; }
+        SmsImportCandidate item = items.get(index);
+        new AlertDialog.Builder(this).setTitle("문자 내용을 직접 등록")
+                .setMessage(item.address + "\n" + CardMath.dateTime(item.transaction.dateMillis) + "\n\n" + item.body)
+                .setNegativeButton("건너뛰기", (d, w) -> editManualSmsCandidates(items, index + 1))
+                .setPositiveButton("내역 확인·수정", (d, w) -> {
+                    item.transaction.source = "문자 내역 가져오기"; item.transaction.memo = "";
+                    if (item.transaction.merchant == null || item.transaction.merchant.isEmpty()) item.transaction.merchant = "문자 내역";
+                    openTransactionEditor(item.transaction, LedgerTransaction.EXPENSE, () -> editManualSmsCandidates(items, index + 1), true);
+                }).show();
+    }
+    private boolean alreadyImported(LedgerTransaction candidate, List<LedgerTransaction> existing) {
+        if (candidate.fingerprint != null && !candidate.fingerprint.isEmpty()) {
+            for (LedgerTransaction item : existing) if (candidate.fingerprint.equals(item.fingerprint)) return true;
+            return false;
+        }
+        for (LedgerTransaction item : existing) {
+            if (candidate.amount == item.amount && candidate.cardId.equals(item.cardId) && candidate.merchant.equals(item.merchant)
+                    && Math.abs(candidate.dateMillis - item.dateMillis) <= 5 * 60 * 1000L) return true;
+        }
+        return false;
+    }
+
+    private boolean isListenerEnabled() {
+        String enabled = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+        String component = new ComponentName(this, CardNoticeListenerService.class).flattenToString();
+        return enabled != null && enabled.contains(component);
+    }
+
+    private boolean notificationsEnabled() {
+        return Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && !notificationsEnabled()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        else toast("카드 한도 도달 알림이 켜져 있어요.");
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQUEST_NOTIFICATIONS) { store = new LedgerStore(this); checkCurrentUsageAlerts(); render(); }
+        else if (requestCode == REQUEST_SMS_HISTORY) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) pickSmsImportMonth();
+            else toast("문자 권한이 없어 월별 내역을 가져오지 못했어요.");
+        }
+    }
+
+    private CardAccount copy(CardAccount c) {
+        CardAccount n = new CardAccount(); n.id = c.id; n.issuer = c.issuer; n.name = c.name; n.lastFour = c.lastFour; n.smsSender = c.smsSender; n.monthlyLimit = c.monthlyLimit;
+        n.periodStartDay = c.periodStartDay; n.periodEndDay = c.periodEndDay; n.paymentDay = c.paymentDay; n.alert80 = c.alert80; n.alert90 = c.alert90; n.alert100 = c.alert100; return n;
+    }
+    private LedgerTransaction copy(LedgerTransaction t) {
+        LedgerTransaction n = new LedgerTransaction(); n.id = t.id; n.cardId = t.cardId; n.merchant = t.merchant; n.amount = t.amount; n.dateMillis = t.dateMillis;
+        n.memo = t.memo; n.kind = t.kind; n.installmentMonths = t.installmentMonths; n.source = t.source; n.fingerprint = t.fingerprint;
+        n.foreignCurrency = t.foreignCurrency; n.foreignAmount = t.foreignAmount; n.fxRate = t.fxRate; n.fxRateDate = t.fxRateDate; return n;
+    }
+
+    private int day(EditText field, String label) {
+        int d = Integer.parseInt(value(field)); if (d < 1 || d > 31) throw new IllegalArgumentException(label + "은 1–31 사이로 입력해 주세요."); return d;
+    }
+    private String value(EditText e) { return e.getText().toString().trim(); }
+    private EditText field(String hint, String value, int inputType) {
+        EditText e = new EditText(this); e.setSingleLine(true); e.setHint(hint); e.setText(value); e.setInputType(inputType); e.setTextSize(14);
+        e.setPadding(dp(12), dp(8), dp(12), dp(8)); e.setBackground(round("#F5F6FA", 11)); return e;
+    }
+    private CheckBox check(String label, boolean checked) { CheckBox c = new CheckBox(this); c.setText(label); c.setTextSize(12); c.setTextColor(color("#44485C")); c.setChecked(checked); return c; }
+    private LinearLayout form() { LinearLayout f = new LinearLayout(this); f.setOrientation(LinearLayout.VERTICAL); f.setPadding(dp(20), dp(4), dp(20), dp(15)); return f; }
+    private void addField(LinearLayout form, String label, View input) {
+        form.addView(text(label, 11, "#707589", true), margin(0, 7, 0, 4)); form.addView(input, new LinearLayout.LayoutParams(-1, dp(47)));
+    }
+    private LinearLayout horizontal() { LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); return row; }
+    private LinearLayout panel(int background, int radius) { LinearLayout v = new LinearLayout(this); v.setBackground(round(background, radius)); v.setElevation(dp(2)); return v; }
+    private LinearLayout panel(String background, int radius) { return panel(color(background), radius); }
+    private GradientDrawable round(int background, int radius) { GradientDrawable d = new GradientDrawable(); d.setColor(background); d.setCornerRadius(dp(radius)); return d; }
+    private GradientDrawable round(String background, int radius) { return round(color(background), radius); }
+    private TextView text(String value, int size, int textColor, boolean bold) {
+        TextView t = new TextView(this); t.setText(value); t.setTextSize(size); t.setTextColor(textColor); t.setTypeface(Typeface.DEFAULT, bold ? Typeface.BOLD : Typeface.NORMAL); t.setGravity(Gravity.CENTER_VERTICAL); return t;
+    }
+    private TextView text(String value, int size, String textColor, boolean bold) { return text(value, size, color(textColor), bold); }
+    private Button button(String label, String bg, String fg) {
+        Button b = new Button(this); b.setText(label); b.setTextSize(11); b.setAllCaps(false); b.setMinHeight(dp(36)); b.setMinimumHeight(dp(36));
+        b.setPadding(dp(10), 0, dp(10), 0); b.setTextColor(fg.startsWith("#") ? color(fg) : Color.WHITE); b.setBackground(round(bg, 12)); return b;
+    }
+    private void toast(String message) { if (message != null && !message.isEmpty()) Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
+    private int color(String hex) { return Color.parseColor(hex); }
+    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private LinearLayout.LayoutParams margin(int left, int top, int right, int bottom) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(dp(left), dp(top), dp(right), dp(bottom)); return p;
+    }
+    private String shortIssuer(String s) { if (s == null || s.isEmpty()) return "카드"; return s.length() > 3 ? s.substring(0, 3) : s; }
+}

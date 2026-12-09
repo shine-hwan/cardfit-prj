@@ -1,0 +1,139 @@
+package com.cardfit.app;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/** Device-local ledger. The JSON payload is encrypted with an Android Keystore AES/GCM key. */
+public final class LedgerStore {
+    private static final String PREFS = "cardfit_local_v1";
+    private static final String DATA = "encrypted_ledger";
+    private static final String KEY_ALIAS = "cardfit_ledger_key_v1";
+    private final SharedPreferences prefs;
+    private final ArrayList<CardAccount> cards = new ArrayList<>();
+    private final ArrayList<LedgerTransaction> transactions = new ArrayList<>();
+    private final HashSet<String> alertedThresholds = new HashSet<>();
+    private long globalMonthlyLimit;
+    private boolean globalAlert80 = true, globalAlert90 = true, globalAlert100 = true;
+    private String loadError = "";
+
+    public LedgerStore(Context context) {
+        prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String encrypted = prefs.getString(DATA, "");
+        if (encrypted.isEmpty()) return;
+        try { readJson(decrypt(encrypted)); }
+        catch (Exception e) { loadError = "기기 암호화 저장소를 읽을 수 없어요. 앱 데이터를 초기화하지 않고 보존했습니다."; }
+    }
+
+    public synchronized List<CardAccount> cards() { return new ArrayList<>(cards); }
+    public synchronized List<LedgerTransaction> transactions() { return new ArrayList<>(transactions); }
+    public synchronized String loadError() { return loadError; }
+    public synchronized long globalMonthlyLimit() { return globalMonthlyLimit; }
+    public synchronized boolean globalAlert80() { return globalAlert80; }
+    public synchronized boolean globalAlert90() { return globalAlert90; }
+    public synchronized boolean globalAlert100() { return globalAlert100; }
+    public synchronized boolean saveGlobalLimit(long limit, boolean a80, boolean a90, boolean a100) {
+        globalMonthlyLimit = limit; globalAlert80 = a80; globalAlert90 = a90; globalAlert100 = a100; return persist();
+    }
+    public synchronized CardAccount card(String id) {
+        for (CardAccount c : cards) if (c.id.equals(id)) return c;
+        return null;
+    }
+
+    public synchronized boolean saveCard(CardAccount card) {
+        for (int i = 0; i < cards.size(); i++) if (cards.get(i).id.equals(card.id)) { cards.set(i, card); return persist(); }
+        cards.add(card); return persist();
+    }
+
+    public synchronized boolean deleteCard(String id) {
+        for (int i = cards.size() - 1; i >= 0; i--) if (cards.get(i).id.equals(id)) cards.remove(i);
+        for (int i = transactions.size() - 1; i >= 0; i--) if (transactions.get(i).cardId.equals(id)) transactions.remove(i);
+        return persist();
+    }
+
+    public synchronized boolean addTransaction(LedgerTransaction transaction) {
+        if (!transaction.fingerprint.isEmpty()) {
+            for (LedgerTransaction t : transactions) if (transaction.fingerprint.equals(t.fingerprint)) return false;
+        }
+        transactions.add(transaction); return persist();
+    }
+
+    public synchronized boolean updateTransaction(LedgerTransaction transaction) {
+        for (int i = 0; i < transactions.size(); i++) if (transactions.get(i).id.equals(transaction.id)) {
+            transactions.set(i, transaction); return persist();
+        }
+        return false;
+    }
+
+    public synchronized boolean deleteTransaction(String id) {
+        for (int i = transactions.size() - 1; i >= 0; i--) if (transactions.get(i).id.equals(id)) transactions.remove(i);
+        return persist();
+    }
+
+    public synchronized boolean hasAlert(String key) { return alertedThresholds.contains(key); }
+    public synchronized boolean markAlert(String key) { alertedThresholds.add(key); return persist(); }
+
+    private void readJson(String plain) throws Exception {
+        JSONObject root = new JSONObject(plain);
+        globalMonthlyLimit = root.optLong("globalLimit", 0); globalAlert80 = root.optBoolean("global80", true);
+        globalAlert90 = root.optBoolean("global90", true); globalAlert100 = root.optBoolean("global100", true);
+        JSONArray ca = root.optJSONArray("cards");
+        if (ca != null) for (int i = 0; i < ca.length(); i++) cards.add(CardAccount.fromJson(ca.getJSONObject(i)));
+        JSONArray ta = root.optJSONArray("transactions");
+        if (ta != null) for (int i = 0; i < ta.length(); i++) transactions.add(LedgerTransaction.fromJson(ta.getJSONObject(i)));
+        JSONArray aa = root.optJSONArray("alerts");
+        if (aa != null) for (int i = 0; i < aa.length(); i++) alertedThresholds.add(aa.getString(i));
+    }
+
+    private boolean persist() {
+        try {
+            JSONObject root = new JSONObject(); JSONArray ca = new JSONArray(); JSONArray ta = new JSONArray(); JSONArray aa = new JSONArray();
+            for (CardAccount c : cards) ca.put(c.toJson());
+            for (LedgerTransaction t : transactions) ta.put(t.toJson());
+            for (String a : alertedThresholds) aa.put(a);
+            root.put("cards", ca); root.put("transactions", ta); root.put("alerts", aa);
+            root.put("globalLimit", globalMonthlyLimit); root.put("global80", globalAlert80); root.put("global90", globalAlert90); root.put("global100", globalAlert100);
+            return prefs.edit().putString(DATA, encrypt(root.toString())).commit();
+        } catch (Exception e) { loadError = "저장에 실패했어요. 저장 공간을 확인해 주세요."; return false; }
+    }
+
+    private String encrypt(String plain) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, secretKey());
+        byte[] encrypted = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+        byte[] iv = cipher.getIV();
+        byte[] payload = new byte[iv.length + encrypted.length]; System.arraycopy(iv, 0, payload, 0, iv.length);
+        System.arraycopy(encrypted, 0, payload, iv.length, encrypted.length);
+        return Base64.encodeToString(payload, Base64.NO_WRAP);
+    }
+
+    private String decrypt(String value) throws Exception {
+        byte[] payload = Base64.decode(value, Base64.NO_WRAP); byte[] iv = new byte[12];
+        System.arraycopy(payload, 0, iv, 0, iv.length); byte[] encrypted = new byte[payload.length - iv.length];
+        System.arraycopy(payload, iv.length, encrypted, 0, encrypted.length);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE, secretKey(), new GCMParameterSpec(128, iv));
+        return new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8);
+    }
+
+    private SecretKey secretKey() throws Exception {
+        KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore"); keyStore.load(null);
+        if (keyStore.containsAlias(KEY_ALIAS)) return ((KeyStore.SecretKeyEntry) keyStore.getEntry(KEY_ALIAS, null)).getSecretKey();
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setRandomizedEncryptionRequired(true).build());
+        return generator.generateKey();
+    }
+}
