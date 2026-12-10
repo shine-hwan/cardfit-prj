@@ -692,7 +692,7 @@ public final class MainActivity extends Activity {
     private static final class ReadReport {
         int sms, mms, rcs, smsMatched, mmsMatched, rcsMatched;
         String mmsStatus = "", rcsUri = "content://im/chat", rcsStatus = "시도 안 함", rcsColumns = "";
-        long rcsTotalRows = -1, rcsDateMin = 0, rcsDateMax = 0;
+        boolean rcsRead;
         List<CardAccount> cards = new ArrayList<>();
         final List<String> samples = new ArrayList<>();
 
@@ -717,7 +717,7 @@ public final class MainActivity extends Activity {
 
         String summary() {
             return "읽은 메시지: SMS " + sms + "건(카드 일치 " + smsMatched + ") · MMS " + mms + "건(카드 일치 " + mmsMatched + ") · RCS "
-                    + (rcsTotalRows < 0 ? rcsStatus : rcs + "건(카드 일치 " + rcsMatched + ")");
+                    + (!rcsRead ? rcsStatus : rcs + "건(카드 일치 " + rcsMatched + ")");
         }
 
         String details() {
@@ -726,11 +726,6 @@ public final class MainActivity extends Activity {
             b.append("· SMS: 이 달 ").append(sms).append("건\n");
             b.append("· MMS: ").append(mmsStatus).append("\n");
             b.append("· RCS (").append(rcsUri).append("): ").append(rcsStatus).append("\n");
-            if (rcsTotalRows >= 0) {
-                b.append("   전체 ").append(rcsTotalRows).append("행");
-                if (rcsDateMin > 0) b.append(", 날짜 범위 ").append(f.format(new java.util.Date(rcsDateMin))).append(" ~ ").append(f.format(new java.util.Date(rcsDateMax)));
-                b.append("\n");
-            }
             if (!rcsColumns.isEmpty()) b.append("   열: ").append(rcsColumns).append("\n");
             b.append("· 등록 카드: ");
             for (int i = 0; i < cards.size(); i++) {
@@ -753,14 +748,36 @@ public final class MainActivity extends Activity {
      * and any refusal or missing provider is ignored (the SMS/MMS results are still shown).
      */
     private void readRcsInbox(long from, long to, List<RawMessage> out, ReadReport report) {
-        Cursor cursor;
-        try { cursor = getContentResolver().query(android.net.Uri.parse(report.rcsUri), null, null, null, null); }
+        android.net.Uri uri = android.net.Uri.parse(report.rcsUri);
+        // 1) Column names differ between Samsung Messages versions: look them up first (no rows are read).
+        String dateName = null;
+        try (Cursor probe = getContentResolver().query(uri, null, "0", null, null)) {
+            if (probe == null) { report.rcsStatus = "저장소 없음 (이 기기에는 해당 RCS 저장소가 없어요)"; return; }
+            report.rcsColumns = String.join(", ", probe.getColumnNames());
+            for (String name : new String[]{"date", "timestamp", "date_sent"}) if (probe.getColumnIndex(name) >= 0) { dateName = name; break; }
+        }
         catch (SecurityException e) { report.rcsStatus = "접근 거부 (" + describe(e) + ")"; return; }
-        catch (Throwable e) { report.rcsStatus = "열 수 없음 (" + describe(e) + ")"; return; }
+        catch (Throwable ignored) { /* Some providers refuse the probe selection; the full query below still tells. */ }
+        // 2) Ask only for the selected month (the date may be stored in ms or in seconds).
+        Cursor cursor = null;
+        if (dateName != null) {
+            String range = dateName + " >= ? AND " + dateName + " < ?";
+            try {
+                cursor = getContentResolver().query(uri, null, "(" + range + ") OR (" + range + ")",
+                        new String[]{String.valueOf(from), String.valueOf(to), String.valueOf(from / 1000), String.valueOf(to / 1000)},
+                        dateName + " DESC");
+            } catch (SecurityException e) { report.rcsStatus = "접근 거부 (" + describe(e) + ")"; return; }
+            catch (Throwable ignored) { cursor = null; }
+        }
+        if (cursor == null) {
+            try { cursor = getContentResolver().query(uri, null, null, null, null); } // Fallback: filtered by date below.
+            catch (SecurityException e) { report.rcsStatus = "접근 거부 (" + describe(e) + ")"; return; }
+            catch (Throwable e) { report.rcsStatus = "열 수 없음 (" + describe(e) + ")"; return; }
+        }
         if (cursor == null) { report.rcsStatus = "저장소 없음 (이 기기에는 해당 RCS 저장소가 없어요)"; return; }
         try (Cursor c = cursor) {
             report.rcsColumns = String.join(", ", c.getColumnNames());
-            report.rcsTotalRows = c.getCount();
+            report.rcsRead = true;
             int body = column(c, "body", "text", "content", "message"), address = column(c, "address", "sender", "from_address", "recipients");
             int date = column(c, "date", "timestamp", "date_sent");
             int id = column(c, "_id");
@@ -771,11 +788,7 @@ public final class MainActivity extends Activity {
             int rows = 0, inMonth = 0, emptyBody = 0;
             while (c.moveToNext() && rows++ < 20000) {
                 long when = c.getLong(date); if (when > 0 && when < 100_000_000_000L) when *= 1000L; // seconds → ms
-                if (when > 0) {
-                    if (report.rcsDateMin == 0 || when < report.rcsDateMin) report.rcsDateMin = when;
-                    if (when > report.rcsDateMax) report.rcsDateMax = when;
-                }
-                if (when < from || when >= to) continue;
+                if (when < from || when >= to) continue; // Only the selected month.
                 inMonth++;
                 String text = RichMessageText.toPlainText(c.getString(body));
                 if (text == null || text.trim().isEmpty()) { emptyBody++; continue; }
