@@ -15,7 +15,18 @@ public final class RichMessageText {
     private static final Pattern STRING_VALUE = Pattern.compile("\"([A-Za-z_][A-Za-z0-9_]*)\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
     /** Keys whose values are never visible card text. */
     private static final Pattern SKIP_KEY = Pattern.compile(
-            "(?i).*(url|uri|id|type|mime|media|thumbnail|height|width|orientation|alignment|postback|data|action|layout|version|style|encoding|size|code)$");
+            "(?i).*(url|uri|id|type|mime|media|thumbnail|height|width|orientation|alignment|postback|data|action|layout|version|style|encoding|size|code)$"
+            + "|(?i).*(padding|margin|color|colour|gravity|radius|font|background|visib|elevation|weight|align|ellipsize|maxlines|spacing|border|shadow|opacity|scale|widget|position|gap).*");
+    /**
+     * Values that are layout/style settings, not visible text: "6dp", "12sp", "#FFFFFF", "bold", "match_parent"...
+     * KB국민카드 RCS cards carry such values (e.g. "padding":"6dp") next to the real text, and they were taken as the merchant.
+     */
+    private static final Pattern STYLE_VALUE = Pattern.compile(
+            "(?i)^(?:-?\\d+(?:\\.\\d+)?\\s*(?:dp|dip|sp|px|pt|%|em|rem)(?:\\s+-?\\d+(?:\\.\\d+)?\\s*(?:dp|dip|sp|px|pt|%|em|rem))*"
+            + "|#[0-9a-f]{3,8}|rgba?\\([^)]*\\)"
+            + "|bold|normal|italic|regular|medium|light|semibold|center|center_vertical|center_horizontal|left|right|start|end|top|bottom"
+            + "|wrap_content|match_parent|fill_parent|visible|invisible|gone|horizontal|vertical|true|false|null|none|auto"
+            + "|linearlayout|textview|imageview|button|view|divider|spacer)$");
 
     private RichMessageText() {}
 
@@ -28,7 +39,7 @@ public final class RichMessageText {
         Matcher m = STRING_VALUE.matcher(trimmed);
         while (m.find()) {
             String key = m.group(1), value = unescape(m.group(2)).trim();
-            if (value.isEmpty() || SKIP_KEY.matcher(key).matches()) continue;
+            if (value.isEmpty() || SKIP_KEY.matcher(key).matches() || STYLE_VALUE.matcher(value).matches()) continue;
             if (value.matches("(?i)^(https?://|www\\.|data:|tel:|content://).*")) continue;
             parts.add(value);
         }

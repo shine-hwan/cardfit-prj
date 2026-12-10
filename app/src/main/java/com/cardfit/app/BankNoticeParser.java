@@ -295,12 +295,34 @@ public final class BankNoticeParser {
     private static final String NOISE = "승인\\s*취소|승인|취소|authorization|approved|purchase|일시불|할부|\\d{1,2}\\s*개월|해외|국내|체크|신용|"
             + "누적|이용|결제|사용|USD|US\\$|KRW|\\$|원(?![가-힣])";
 
+    /** Field captions in card-style messages; a line holding only one of these is never the merchant. */
+    private static final Pattern FIELD_LABEL = Pattern.compile(
+            "(?:고객\\s*명?|성명|이름|승인\\s*(?:시각|시간|일시|일자|번호|금액)|거래\\s*(?:일시|일자|시각)|이용\\s*(?:일시|일자|시각|카드|금액)"
+            + "|일시|일자|시각|카드\\s*번호|카드|금액|할부\\s*(?:개월)?|결제\\s*방법|구분|상태|내역|가맹점\\s*명?|누적\\s*(?:금액)?)");
+    /** Layout values that may leak from rich-card JSON (e.g. "6dp"). */
+    private static final Pattern STYLE_TOKEN = Pattern.compile(
+            "(?i)(?:-?\\d+(?:\\.\\d+)?\\s*(?:dp|dip|sp|px|pt|em|rem)\\s*)+|#[0-9a-f]{3,8}|wrap_content|match_parent");
+
     private static String merchantFrom(String raw, int start, int end) {
         // 1) Usual layout: amount → (installment) → date time → merchant → 누적...
         String after = raw.substring(end);
         Matcher time = TIME.matcher(after);
         String region = null;
-        if (time.find() && time.start() <= 40) region = after.substring(time.end());
+        boolean timeFound = time.find();
+        // 0) Card-style layout (KB국민카드 RCS): one value per line — amount, merchant, "고객명", name, "승인시각", time.
+        //    When the time is on a later line than the amount, the merchant is the first real line in between.
+        int nl = after.indexOf('\n');
+        if (timeFound && nl >= 0) {
+            int stop = time.start();
+            if (nl < stop) {
+                String[] between = after.substring(nl + 1, stop).split("\n");
+                for (String line : between) {
+                    String c = cleanMerchant(line);
+                    if (!c.isEmpty() && issuer(c).isEmpty()) return c;
+                }
+            }
+        }
+        if (timeFound && time.start() <= 40) region = after.substring(time.end());
         else {
             Matcher date = DATE_LIKE.matcher(after);
             if (date.find() && date.start() <= 40) region = after.substring(date.end());
@@ -336,6 +358,10 @@ public final class BankNoticeParser {
                 .replaceAll("(?<![A-Za-z가-힣0-9])[0-9][0-9,]*(?:\\.[0-9]+)?\\s*원?(?![A-Za-z가-힣0-9])", " ")
                 .replaceAll("[*＊]{1,}", " ");
         s = SPACE.matcher(s).replaceAll(" ").replaceAll("^[·:/|()\\-, ]+|[·:/|()\\-, ]+$", "").trim();
+        // "가맹점명: 스마일약국" → "스마일약국"
+        s = s.replaceFirst("^(?:이용\\s*)?가맹점\\s*명?\\s*[:：]?\\s*", "").trim();
+        if (FIELD_LABEL.matcher(s).matches()) return "";
+        if (STYLE_TOKEN.matcher(s).matches()) return "";
         if (s.matches(".*(?:님|씨)$")) return "";
         if (s.length() < 2 || s.length() > 40) return "";
         if (!s.matches(".*[가-힣A-Za-z].*")) return "";
