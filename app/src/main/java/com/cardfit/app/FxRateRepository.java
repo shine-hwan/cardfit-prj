@@ -47,7 +47,7 @@ public final class FxRateRepository {
         transaction.fxRate = entry.getValue(); transaction.fxRateDate = entry.getKey();
         long won = Math.round(Math.abs(transaction.foreignAmount) * transaction.fxRate);
         transaction.amount = transaction.foreignAmount < 0 ? -won : won;
-        transaction.memo = String.format(Locale.KOREA, "해외승인 USD %.2f × %.2f원 (환율일 %s)", Math.abs(transaction.foreignAmount), transaction.fxRate, transaction.fxRateDate);
+        transaction.memo = String.format(Locale.KOREA, "해외승인 USD %,.2f × %,.2f원 (환율일 %s)", Math.abs(transaction.foreignAmount), transaction.fxRate, transaction.fxRateDate);
         return true;
     }
 }

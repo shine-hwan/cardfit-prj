@@ -73,7 +73,7 @@ public final class CardNoticeListenerService extends NotificationListenerService
                         try { Thread.sleep(5000L * (attempt + 1)); } catch (InterruptedException ignored) { return; }
                     }
                 }
-                if (!converted) pending.memo = String.format(Locale.KOREA, "환율 확인 필요 · USD %.2f (원화 금액을 입력해 주세요)", Math.abs(pending.foreignAmount));
+                if (!converted) pending.memo = String.format(Locale.KOREA, "환율 확인 필요 · USD %,.2f (원화 금액을 입력해 주세요)", Math.abs(pending.foreignAmount));
                 saveTransaction(card.id, pending);
             }, "cardfit-usd-rate").start();
             return true;

@@ -410,7 +410,7 @@ public final class MainActivity extends Activity {
         kindAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item); kindSpinner.setAdapter(kindAdapter);
         kindSpinner.setSelection(LedgerTransaction.INCOME.equals(tx.kind) ? 1 : 0);
         EditText merchant = field("내역 이름", tx.merchant.equals("카드 결제") ? "" : tx.merchant, InputType.TYPE_CLASS_TEXT);
-        EditText amount = field("금액 (원)", tx.amount == 0 ? "" : String.valueOf(Math.abs(tx.amount)), InputType.TYPE_CLASS_NUMBER);
+        EditText amount = moneyField("금액 (원, 예: 12,000)", Math.abs(tx.amount));
         EditText memo = field("메모 (선택)", tx.memo, InputType.TYPE_CLASS_TEXT);
         EditText installment = field("카드 할부 개월 수 (일시불은 1)", String.valueOf(tx.installmentMonths), InputType.TYPE_CLASS_NUMBER);
         ArrayList<String> choices = new ArrayList<>(); choices.add("현금 / 계좌");
@@ -440,7 +440,7 @@ public final class MainActivity extends Activity {
                     boolean incomeKind = kindSpinner.getSelectedItemPosition() == 1;
                     String title = value(merchant), note = value(memo);
                     if (title.isEmpty()) throw new IllegalArgumentException("내역 이름을 입력해 주세요.");
-                    long entered = Long.parseLong(value(amount).replace(",", "")); if (entered <= 0) throw new IllegalArgumentException("금액은 1원 이상 입력해 주세요.");
+                    long entered = moneyValue(amount); if (entered <= 0) throw new IllegalArgumentException("금액은 1원 이상 입력해 주세요.");
                     int pos = incomeKind ? 0 : cardSpinner.getSelectedItemPosition();
                     if (pos > 0 && pos > cards.size()) throw new IllegalArgumentException("사용 카드를 다시 선택해 주세요.");
                     int months = pos == 0 ? 1 : Integer.parseInt(value(installment));
@@ -612,7 +612,7 @@ public final class MainActivity extends Activity {
                 LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, true);
                 boolean parsed = transaction != null;
                 report.mms(m, matched.name + " 일치" + (!parsed ? " · 금액 미인식" : transaction.amount == 0 && transaction.foreignAmount != 0
-                        ? String.format(Locale.KOREA, " · USD %.2f", Math.abs(transaction.foreignAmount)) : " · " + CardMath.won(Math.abs(transaction.amount))));
+                        ? String.format(Locale.KOREA, " · USD %,.2f", Math.abs(transaction.foreignAmount)) : " · " + CardMath.won(Math.abs(transaction.amount))));
                 if (parsed && transaction.fingerprint != null && !seenFingerprints.add(transaction.fingerprint)) continue;
                 if (!parsed && !BankNoticeParser.isMonthlyCardApprovalCandidate(m.address, m.body)) { otherMessages++; continue; }
                 if (transaction == null) {
@@ -949,9 +949,9 @@ public final class MainActivity extends Activity {
                 continue;
             }
             recognized++;
-            String amountLabel = t.amount == 0 && "USD".equals(t.foreignCurrency) ? String.format(Locale.KOREA, "USD %.2f · 환율 확인 필요", Math.abs(t.foreignAmount))
+            String amountLabel = t.amount == 0 && "USD".equals(t.foreignCurrency) ? String.format(Locale.KOREA, "USD %,.2f · 환율 확인 필요", Math.abs(t.foreignAmount))
                     : (t.amount < 0 ? "취소 " : "") + CardMath.won(Math.abs(t.amount));
-            String fxLabel = t.fxRate > 0 ? String.format(Locale.KOREA, " · USD %.2f × %.2f (%s)", Math.abs(t.foreignAmount), t.fxRate, t.fxRateDate) : "";
+            String fxLabel = t.fxRate > 0 ? String.format(Locale.KOREA, " · USD %,.2f × %,.2f (%s)", Math.abs(t.foreignAmount), t.fxRate, t.fxRateDate) : "";
             labels[i] = "✔ " + dateLabel + " · " + t.merchant + " · " + amountLabel + fxLabel
                     + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : "") + (card == null ? "" : " · " + card.name) + importedLabel + "\n" + raw;
             checked[i] = !item.duplicate && t.amount != 0;
