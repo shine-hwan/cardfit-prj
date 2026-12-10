@@ -607,10 +607,12 @@ public final class MainActivity extends Activity {
                 // Only messages naming a registered card's issuer and last 4 digits are imported.
                 report.count(m.key, false);
                 CardAccount matched = CardMatcher.matchRegistered(registeredCards, m.address, m.body);
-                if (matched == null) { otherMessages++; report.sample(m); continue; }
+                if (matched == null) { otherMessages++; report.sample(m); report.mms(m, "카드 불일치"); continue; }
                 report.count(m.key, true);
                 LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, true);
                 boolean parsed = transaction != null;
+                report.mms(m, matched.name + " 일치" + (!parsed ? " · 금액 미인식" : transaction.amount == 0 && transaction.foreignAmount != 0
+                        ? String.format(Locale.KOREA, " · USD %.2f", Math.abs(transaction.foreignAmount)) : " · " + CardMath.won(Math.abs(transaction.amount))));
                 if (parsed && transaction.fingerprint != null && !seenFingerprints.add(transaction.fingerprint)) continue;
                 if (!parsed && !BankNoticeParser.isMonthlyCardApprovalCandidate(m.address, m.body)) { otherMessages++; continue; }
                 if (transaction == null) {
@@ -709,6 +711,20 @@ public final class MainActivity extends Activity {
             samples.add("[" + source + "] " + preview + "\n   → " + BankNoticeParser.explain(m.body));
         }
 
+        /** Every MMS (LMS) read for the month, newest first, with its text and what the import made of it. */
+        final List<String> mmsLines = new ArrayList<>();
+        int mmsHidden;
+        void mms(RawMessage m, String result) {
+            if (!m.key.startsWith("mms:")) return;
+            if (mmsLines.size() >= 40) { mmsHidden++; return; }
+            String preview = m.body.replaceAll("\\s+", " ").replace("[Web발신]", "").trim();
+            if (preview.length() > 150) preview = preview.substring(0, 150) + "…";
+            String when = new SimpleDateFormat("M/d HH:mm", Locale.KOREA).format(new java.util.Date(m.date));
+            String line = when + " · " + (m.address.isEmpty() ? "발신번호 없음" : m.address) + " · " + result + "\n   " + preview;
+            if (result.startsWith("카드 불일치")) line += "\n   → " + BankNoticeParser.explain(m.body);
+            mmsLines.add(line);
+        }
+
         void count(String key, boolean matched) {
             if (key.startsWith("sms:")) { if (matched) smsMatched++; else sms++; }
             else if (key.startsWith("mms:")) { if (matched) mmsMatched++; else mms++; }
@@ -732,6 +748,11 @@ public final class MainActivity extends Activity {
                 CardAccount c = cards.get(i);
                 if (i > 0) b.append(", ");
                 b.append(c.name).append("(").append(c.issuer.isEmpty() ? "카드사 없음" : c.issuer).append(" ").append(c.lastFour.isEmpty() ? "끝자리 없음" : c.lastFour).append(")");
+            }
+            if (!mmsLines.isEmpty()) {
+                b.append("\n\n[이 달에 읽은 MMS(장문) ").append(mmsLines.size() + mmsHidden).append("건]\n");
+                for (String line : mmsLines) b.append(line).append("\n");
+                if (mmsHidden > 0) b.append("… 외 ").append(mmsHidden).append("건\n");
             }
             if (!samples.isEmpty()) {
                 b.append("\n\n[카드와 일치하지 않은 카드 관련 메시지 예시]\n");
