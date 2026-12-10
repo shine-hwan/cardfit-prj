@@ -1,79 +1,146 @@
 package com.cardfit.app;
 
 import android.app.Notification;
+import android.os.Bundle;
+import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
-import android.os.Build;
-import android.os.Bundle;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.Calendar;
+import java.util.List;
+import java.util.Locale;
 import java.util.TreeMap;
 
-/** Reads notification text locally; only public FX reference data is requested for USD approvals. */
+/**
+ * Reads message-app notification text locally. Message bodies are never written to disk;
+ * only the parsed merchant, amount, date and card are stored (encrypted).
+ * Only public FX reference data is requested for USD approvals.
+ */
 public final class CardNoticeListenerService extends NotificationListenerService {
+    /** MessagingStyle notifications repeat older unread messages; only look at recent ones. */
+    private static final long RECENT_WINDOW_MS = 10L * 60 * 1000;
+
+    private static final String[] KNOWN_MESSAGE_APPS = {
+            "com.samsung.android.messaging", "com.google.android.apps.messaging", "com.android.mms",
+            "com.android.messaging", "com.lge.message", "com.skt.prod.messaging", "com.kt.mms",
+            "com.lguplus.message", "com.lguplus.mms", "com.sec.mms"};
+
+    private static final class IncomingMessage {
+        final String sender; final String text; final long time;
+        IncomingMessage(String sender, String text, long time) { this.sender = sender; this.text = text; this.time = time; }
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null || sbn.getNotification() == null || !isLikelyMessagingPackage(sbn.getPackageName())) return;
-        Notification n = sbn.getNotification(); Bundle extras = n.extras;
-        String title = extras == null ? "" : String.valueOf(extras.getCharSequence(Notification.EXTRA_TITLE, ""));
-        StringBuilder body = new StringBuilder();
-        if (extras != null) {
-            CharSequence text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
-            if (text == null) text = extras.getCharSequence(Notification.EXTRA_TEXT);
-            if (text != null) body.append(text);
-            CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
-            if (lines != null) for (CharSequence line : lines) if (line != null && !body.toString().contains(line)) body.append(' ').append(line);
-        }
-        String message = body.toString().trim();
-        if (message.isEmpty()) return;
-        if (!BankNoticeParser.isCardApprovalOrCancellation(title, message)) return;
-        LedgerTransaction transaction = BankNoticeParser.parse(sbn.getPackageName(), title, message, sbn.getPostTime());
-        if (transaction == null) {
-            transaction = new LedgerTransaction();
-            transaction.kind = LedgerTransaction.EXPENSE;
-            transaction.amount = 0;
-            transaction.dateMillis = sbn.getPostTime();
-            transaction.merchant = "문자 승인 확인 필요";
-            transaction.memo = message;
-            transaction.source = "문자 자동";
-            transaction.fingerprint = sbn.getPackageName() + "|" + title + "|" + message + "|" + sbn.getPostTime();
-        }
+        Notification n = sbn.getNotification();
+        if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return; // The child notification carries the real text.
+        for (IncomingMessage message : extractMessages(n, sbn.getPostTime())) handle(message);
+    }
+
+    private void handle(IncomingMessage message) {
+        if (message.text.isEmpty()) return;
+        if (!BankNoticeParser.isCardApprovalOrCancellation(message.sender, message.text)) return;
+        LedgerTransaction transaction = BankNoticeParser.parse("notification", message.sender, message.text, message.time);
+        // Unsupported formats are not stored: the user can share the message to CardFit instead (see README).
+        if (transaction == null) return;
 
         if (transaction.amount == 0 && "USD".equals(transaction.foreignCurrency)) {
-            transaction.memo = String.format(java.util.Locale.KOREA, "환율 확인 필요 · USD %.2f · %s", Math.abs(transaction.foreignAmount), message);
-            LedgerTransaction pendingTransaction = transaction;
+            transaction.memo = String.format(Locale.KOREA, "환율 확인 필요 · USD %.2f", Math.abs(transaction.foreignAmount));
+            LedgerTransaction pending = transaction;
             new Thread(() -> {
                 try {
-                    Calendar day = Calendar.getInstance(); day.setTimeInMillis(pendingTransaction.dateMillis);
+                    Calendar day = Calendar.getInstance(); day.setTimeInMillis(pending.dateMillis);
                     TreeMap<String, Double> rates = FxRateRepository.usdKrwForMonth(day.get(Calendar.YEAR), day.get(Calendar.MONTH));
-                    FxRateRepository.applyUsdKrw(pendingTransaction, rates);
-                } catch (Exception ignored) { /* Keep the SMS as an editable zero-amount transaction if FX is unavailable. */ }
-                saveTransaction(title, message, pendingTransaction);
+                    FxRateRepository.applyUsdKrw(pending, rates);
+                } catch (Exception ignored) { /* Keep it as an editable zero-amount transaction if FX is unavailable. */ }
+                saveTransaction(message.sender, message.text, pending);
             }, "cardfit-usd-rate").start();
             return;
         }
-        saveTransaction(title, message, transaction);
+        saveTransaction(message.sender, message.text, transaction);
     }
 
-    private void saveTransaction(String title, String message, LedgerTransaction transaction) {
+    /**
+     * Google Messages / Samsung Messages use MessagingStyle: EXTRA_TEXT may only say "새 메시지 2개",
+     * while the actual bodies sit in EXTRA_MESSAGES. Fall back to big text / text lines otherwise.
+     */
+    private List<IncomingMessage> extractMessages(Notification n, long postTime) {
+        ArrayList<IncomingMessage> out = new ArrayList<>();
+        Bundle extras = n.extras;
+        if (extras == null) return out;
+        String title = text(extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE));
+        if (title.isEmpty()) title = text(extras.getCharSequence(Notification.EXTRA_TITLE));
+
+        Parcelable[] messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        if (messages != null && messages.length > 0) {
+            for (Parcelable p : messages) {
+                if (!(p instanceof Bundle)) continue;
+                Bundle m = (Bundle) p;
+                String body = text(m.getCharSequence("text"));
+                long time = m.getLong("time", postTime);
+                if (time <= 0) time = postTime;
+                if (postTime - time > RECENT_WINDOW_MS) continue;
+                String sender = text(m.getCharSequence("sender"));
+                if (sender.isEmpty()) sender = title;
+                out.add(new IncomingMessage(sender, body, time));
+            }
+            if (!out.isEmpty()) return out;
+        }
+
+        StringBuilder body = new StringBuilder();
+        CharSequence big = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        CharSequence normal = extras.getCharSequence(Notification.EXTRA_TEXT);
+        if (big != null && big.length() >= (normal == null ? 0 : normal.length())) body.append(big);
+        else if (normal != null) body.append(normal);
+        CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+        if (lines != null) for (CharSequence line : lines) {
+            if (line != null && body.indexOf(line.toString()) < 0) body.append('\n').append(line);
+        }
+        out.add(new IncomingMessage(title, body.toString().trim(), postTime));
+        return out;
+    }
+
+    private static String text(CharSequence value) { return value == null ? "" : value.toString().trim(); }
+
+    private void saveTransaction(String sender, String message, LedgerTransaction transaction) {
         synchronized (CardNoticeListenerService.class) {
             LedgerStore store = new LedgerStore(this);
             List<CardAccount> cards = store.cards();
-            CardAccount match = CardMatcher.match(cards, title, message);
+            CardAccount match = CardMatcher.match(cards, sender, message);
             if (match != null) transaction.cardId = match.id;
+            if (isDuplicate(transaction, store.transactions())) return;
 
-            long oldAmount = match == null ? 0 : CardMath.currentAmount(match, store.transactions(), System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            long oldAmount = match == null ? 0 : CardMath.currentAmount(match, store.transactions(), now);
             long oldOverall = overallAmount(cards, store.transactions());
             if (!store.addTransaction(transaction)) return;
             LedgerStore updated = new LedgerStore(this);
             if (match != null) {
                 CardAccount fresh = updated.card(match.id);
                 if (fresh != null) ThresholdNotifier.check(this, updated, fresh, oldAmount,
-                        CardMath.currentAmount(fresh, updated.transactions(), System.currentTimeMillis()), System.currentTimeMillis());
+                        CardMath.currentAmount(fresh, updated.transactions(), now), now);
             }
-            ThresholdNotifier.checkOverall(this, updated, oldOverall, overallAmount(updated.cards(), updated.transactions()), System.currentTimeMillis());
+            ThresholdNotifier.checkOverall(this, updated, oldOverall, overallAmount(updated.cards(), updated.transactions()), now);
         }
+    }
+
+    /**
+     * Exact duplicate: same content fingerprint. Cross-route duplicate: the same approval already arrived by
+     * another route (notification vs. monthly import vs. share) — same amount, same card (or unassigned),
+     * within 10 minutes. Two real purchases of equal amount from the same route are kept.
+     */
+    static boolean isDuplicate(LedgerTransaction candidate, List<LedgerTransaction> existing) {
+        for (LedgerTransaction item : existing) {
+            if (candidate.fingerprint != null && !candidate.fingerprint.isEmpty() && candidate.fingerprint.equals(item.fingerprint)) return true;
+            if (candidate.amount == 0 && candidate.foreignAmount == 0) continue;
+            if (String.valueOf(candidate.source).equals(item.source) || "수동".equals(item.source)) continue;
+            boolean sameAmount = candidate.amount != 0 ? candidate.amount == item.amount
+                    : (item.foreignAmount != 0 && Math.abs(candidate.foreignAmount - item.foreignAmount) < 0.005);
+            boolean sameCard = candidate.cardId.isEmpty() || item.cardId.isEmpty() || candidate.cardId.equals(item.cardId);
+            if (sameAmount && sameCard && Math.abs(candidate.dateMillis - item.dateMillis) <= RECENT_WINDOW_MS) return true;
+        }
+        return false;
     }
 
     private long overallAmount(List<CardAccount> cards, List<LedgerTransaction> transactions) {
@@ -84,7 +151,8 @@ public final class CardNoticeListenerService extends NotificationListenerService
 
     private boolean isLikelyMessagingPackage(String packageName) {
         if (packageName == null) return false;
-        String p = packageName.toLowerCase();
+        String p = packageName.toLowerCase(Locale.ROOT);
+        for (String known : KNOWN_MESSAGE_APPS) if (p.equals(known)) return true;
         return p.contains("messaging") || p.contains("message") || p.contains("sms") || p.contains("mms");
     }
 }

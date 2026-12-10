@@ -430,7 +430,7 @@ public final class MainActivity extends Activity {
                     tx.kind = incomeKind ? LedgerTransaction.INCOME : LedgerTransaction.EXPENSE;
                     tx.merchant = title; tx.memo = note; tx.amount = incomeKind ? entered : (wasRefund ? -entered : entered);
                     tx.cardId = pos == 0 ? "" : cards.get(pos - 1).id; tx.dateMillis = date[0]; tx.installmentMonths = months;
-                    if (createNew && !"문자 공유".equals(tx.source)) tx.source = "수동";
+                    if (createNew && (tx.source == null || !tx.source.startsWith("문자"))) tx.source = "수동";
                     boolean saved = createNew ? store.addTransaction(tx) : store.updateTransaction(tx);
                     if (!saved) throw new IllegalArgumentException("거래를 저장하지 못했습니다.");
                     LedgerStore updated = new LedgerStore(this); List<CardAccount> afterCards = updated.cards(); List<LedgerTransaction> afterTransactions = updated.transactions();
@@ -449,11 +449,32 @@ public final class MainActivity extends Activity {
     }
 
     private void handleSharedText(String raw) {
-        String title = ""; LedgerTransaction parsed = BankNoticeParser.parse("shared-text", title, raw, System.currentTimeMillis());
+        LedgerTransaction parsed = BankNoticeParser.parse("shared-text", "", raw, System.currentTimeMillis());
         if (parsed == null) { toast("승인 금액이 포함된 카드 문자를 찾지 못했어요. 직접 입력해 주세요."); tab = TAB_HISTORY; render(); return; }
         parsed.source = "문자 공유";
-        List<CardAccount> cards = store.cards(); if (cards.size() == 1) parsed.cardId = cards.get(0).id;
-        toast("문자 내용을 확인하고 카드와 할부 개월을 지정해 주세요."); openTransactionEditor(parsed);
+        CardAccount matched = CardMatcher.match(store.cards(), "", raw, true);
+        if (matched != null) parsed.cardId = matched.id;
+        if (CardNoticeListenerService.isDuplicate(parsed, store.transactions())) {
+            toast("이미 등록된 승인 문자예요."); tab = TAB_HISTORY; render(); return;
+        }
+        if (parsed.amount == 0 && "USD".equals(parsed.foreignCurrency)) {
+            ProgressDialog progress = new ProgressDialog(this); progress.setMessage("승인일 기준 USD/KRW 환율을 조회하고 있어요."); progress.setCancelable(false); progress.show();
+            new Thread(() -> {
+                try {
+                    Calendar day = Calendar.getInstance(); day.setTimeInMillis(parsed.dateMillis);
+                    FxRateRepository.applyUsdKrw(parsed, FxRateRepository.usdKrwForMonth(day.get(Calendar.YEAR), day.get(Calendar.MONTH)));
+                } catch (Exception ignored) { }
+                runOnUiThread(() -> { progress.dismiss(); openSharedEditor(parsed); });
+            }, "cardfit-share-rate").start();
+            return;
+        }
+        openSharedEditor(parsed);
+    }
+
+    private void openSharedEditor(LedgerTransaction parsed) {
+        toast(parsed.amount == 0 ? "환율을 가져오지 못했어요. 원화 금액을 입력해 주세요." : "문자 내용을 확인하고 카드와 할부 개월을 지정해 주세요.");
+        // A shared message is a new transaction: open the editor in create mode so 저장 adds it.
+        openTransactionEditor(parsed, LedgerTransaction.EXPENSE, null, true);
     }
 
     private void openListenerSettings() {
@@ -464,7 +485,7 @@ public final class MainActivity extends Activity {
     private void openMonthlySmsImport() {
         if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
             new AlertDialog.Builder(this).setTitle("문자 내역 접근")
-                    .setMessage("선택한 달의 받은 문자 전체를 목록에 표시합니다. 사용자가 선택한 문자만 거래로 등록하며, 본문은 이 기기에서만 처리합니다. 문자 읽기 권한을 허용할까요?")
+                    .setMessage("선택한 달의 받은 문자(SMS·장문 LMS/MMS) 전체를 목록에 표시합니다. 사용자가 선택한 문자만 거래로 등록하며, 본문은 이 기기에서만 처리하고 저장하지 않습니다. 문자 읽기 권한을 허용할까요?")
                     .setNegativeButton("취소", null)
                     .setPositiveButton("권한 허용", (d, w) -> requestPermissions(new String[]{Manifest.permission.READ_SMS}, REQUEST_SMS_HISTORY)).show();
             return;
@@ -472,10 +493,32 @@ public final class MainActivity extends Activity {
         pickSmsImportMonth();
     }
 
+    /** Android 13+ blocks READ_SMS for sideloaded APKs until "제한된 설정 허용" is turned on in App info. */
+    private void showSmsPermissionHelp() {
+        new AlertDialog.Builder(this).setTitle("문자 읽기 권한이 막혀 있어요")
+                .setMessage("APK로 직접 설치한 앱은 Android가 문자 권한을 '제한된 설정'으로 막을 수 있어요.\n\n"
+                        + "1. 아래 '앱 정보 열기'를 누릅니다.\n2. 오른쪽 위 ⋮ 메뉴에서 '제한된 설정 허용'을 누릅니다.\n"
+                        + "3. 권한 → SMS(문자)를 '허용'으로 바꿉니다.\n4. 카드핏으로 돌아와 다시 불러오기를 누릅니다.")
+                .setNegativeButton("닫기", null)
+                .setPositiveButton("앱 정보 열기", (d, w) -> {
+                    try { startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + getPackageName()))); }
+                    catch (Exception e) { toast("설정 → 애플리케이션 → 카드핏에서 권한을 허용해 주세요."); }
+                }).show();
+    }
+
     private void pickSmsImportMonth() {
         Calendar now = Calendar.getInstance();
-        new DatePickerDialog(this, (picker, year, month, day) -> loadSmsForMonth(year, month),
-                now.get(Calendar.YEAR), now.get(Calendar.MONTH), 1).show();
+        DatePickerDialog picker = new DatePickerDialog(this, (view, year, month, day) -> loadSmsForMonth(year, month),
+                now.get(Calendar.YEAR), now.get(Calendar.MONTH), 1);
+        picker.setTitle("불러올 달을 선택하세요 (일자는 무시됩니다)");
+        picker.show();
+    }
+
+    private static final class RawMessage {
+        final String key, address, body; final long date;
+        RawMessage(String key, String address, String body, long date) {
+            this.key = key; this.address = address == null ? "" : address; this.body = body == null ? "" : body; this.date = date;
+        }
     }
 
     private static final class SmsImportCandidate {
@@ -483,90 +526,174 @@ public final class MainActivity extends Activity {
         final String address;
         final String body;
         final boolean parsed;
-        SmsImportCandidate(LedgerTransaction transaction, String address, String body, boolean parsed) {
+        final boolean approvalLike;
+        boolean duplicate;
+        SmsImportCandidate(LedgerTransaction transaction, String address, String body, boolean parsed, boolean approvalLike) {
             this.transaction = transaction; this.address = address == null ? "" : address;
-            this.body = body == null ? "" : body; this.parsed = parsed;
+            this.body = body == null ? "" : body; this.parsed = parsed; this.approvalLike = approvalLike;
         }
     }
 
     private void loadSmsForMonth(int year, int month) {
         Calendar start = Calendar.getInstance(); start.clear(); start.set(year, month, 1);
         Calendar end = (Calendar) start.clone(); end.add(Calendar.MONTH, 1);
-        ArrayList<SmsImportCandidate> candidates = new ArrayList<>();
+        long from = start.getTimeInMillis(), to = end.getTimeInMillis();
+        ProgressDialog progress = new ProgressDialog(this); progress.setMessage(year + "년 " + (month + 1) + "월 문자를 읽고 있어요.");
+        progress.setCancelable(false); progress.show();
         List<CardAccount> registeredCards = store.cards();
-        int[] scanned = {0};
-        String[] columns = {"_id", "address", "body", "date"};
-        try (Cursor cursor = getContentResolver().query(android.provider.Telephony.Sms.Inbox.CONTENT_URI, columns,
-                "date >= ? AND date < ?", new String[]{String.valueOf(start.getTimeInMillis()), String.valueOf(end.getTimeInMillis())}, "date DESC")) {
-            if (cursor != null) while (cursor.moveToNext()) {
-                scanned[0]++;
-                String id = cursor.getString(0), address = cursor.getString(1), body = cursor.getString(2); long date = cursor.getLong(3);
-                if (!isApprovalSmsCandidate(address, body)) continue;
-                CardAccount matched = CardMatcher.match(registeredCards, address, body, true);
-                LedgerTransaction transaction = BankNoticeParser.parseHistory(address, body, date, matched != null);
+        List<LedgerTransaction> existing = store.transactions();
+        new Thread(() -> {
+            ArrayList<RawMessage> messages = new ArrayList<>(); String error = "";
+            try {
+                readSmsInbox(from, to, messages);
+                readMmsInbox(from, to, messages); // 카드사 장문(LMS) 승인 문자는 MMS 테이블에 저장되는 경우가 많습니다.
+            } catch (SecurityException e) { error = "permission"; }
+            catch (Exception e) { error = e.getMessage() == null ? "문자 내역을 읽지 못했어요." : e.getMessage(); }
+            Collections.sort(messages, (x, y) -> Long.compare(y.date, x.date));
+
+            ArrayList<SmsImportCandidate> candidates = new ArrayList<>();
+            boolean needsFx = false;
+            for (RawMessage m : messages) {
+                boolean approvalLike = BankNoticeParser.isMonthlyCardApprovalCandidate(m.address, m.body);
+                CardAccount matched = CardMatcher.match(registeredCards, m.address, m.body, true);
+                boolean configuredSender = CardMatcher.match(registeredCards, m.address, m.body, false) != null;
+                LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, configuredSender);
                 boolean parsed = transaction != null;
                 if (transaction == null) {
                     transaction = new LedgerTransaction(); transaction.kind = LedgerTransaction.EXPENSE;
-                    transaction.amount = 0; transaction.dateMillis = date; transaction.merchant = address; transaction.memo = "";
+                    transaction.amount = 0; transaction.dateMillis = m.date; transaction.merchant = m.address;
+                    transaction.fingerprint = "sms-history:" + m.key;
                 }
-                transaction.source = "문자 내역 가져오기"; transaction.memo = "문자 승인 자동 등록"; transaction.fingerprint = "sms-history:" + id;
-                transaction.cardId = matched == null ? "" : matched.id;
-                candidates.add(new SmsImportCandidate(transaction, address, body, parsed));
+                transaction.source = "문자 내역 가져오기";
+                transaction.memo = parsed ? "문자 승인 자동 등록" : "";
+                transaction.cardId = parsed && matched != null ? matched.id : "";
+                if (parsed && "USD".equals(transaction.foreignCurrency) && transaction.amount == 0) needsFx = true;
+                SmsImportCandidate candidate = new SmsImportCandidate(transaction, m.address, m.body, parsed, approvalLike || parsed);
+                candidate.duplicate = parsed && CardNoticeListenerService.isDuplicate(transaction, existing);
+                candidates.add(candidate);
             }
-        } catch (SecurityException e) {
-            toast("문자함 접근 권한을 사용할 수 없어요. 설치 출처 또는 기기 정책에서 제한했는지 확인해 주세요."); return;
-        } catch (Exception e) { toast("문자 내역을 읽지 못했어요."); return; }
-        if (candidates.isEmpty()) {
-            String reason = scanned[0] == 0
-                    ? "선택한 달의 받은 문자가 0건입니다. 월 선택과 문자 읽기 권한을 확인해 주세요."
-                    : "선택한 달의 받은 문자 " + scanned[0] + "건에서 승인/취소 문구가 있는 문자를 찾지 못했습니다. 카드 문자함과 선택한 월을 확인해 주세요.";
-            new AlertDialog.Builder(this).setTitle(year + "년 " + (month + 1) + "월 가져오기 결과").setMessage(reason)
-                    .setPositiveButton("확인", null).show(); return;
-        }
-        boolean needsFx = false; for (SmsImportCandidate candidate : candidates) if (candidate.parsed && "USD".equals(candidate.transaction.foreignCurrency) && candidate.transaction.amount == 0) needsFx = true;
-        if (needsFx) {
-            ProgressDialog progress = new ProgressDialog(this); progress.setMessage("승인일 기준 USD/KRW 환율을 조회하고 있어요."); progress.setCancelable(false); progress.show();
-            new Thread(() -> {
-                TreeMap<String, Double> rates = null; String error = "";
-                try { rates = FxRateRepository.usdKrwForMonth(year, month); } catch (Exception e) { error = e.getMessage() == null ? "환율 조회 실패" : e.getMessage(); }
-                final TreeMap<String, Double> foundRates = rates; final String rateError = error;
-                runOnUiThread(() -> {
-                    progress.dismiss();
-                    if (foundRates != null) applyUsdRates(candidates, foundRates);
-                    showSmsCandidates(year, month, candidates, scanned[0], rateError);
-                });
-            }).start();
-        } else showSmsCandidates(year, month, candidates, scanned[0], "");
+            String rateError = "";
+            if (needsFx) {
+                try { applyUsdRates(candidates, FxRateRepository.usdKrwForMonth(year, month)); }
+                catch (Exception e) { rateError = e.getMessage() == null ? "환율 조회 실패" : e.getMessage(); }
+            }
+            final String readError = error, fxError = rateError; final int scanned = messages.size();
+            runOnUiThread(() -> {
+                progress.dismiss();
+                if ("permission".equals(readError)) { showSmsPermissionHelp(); return; }
+                if (!readError.isEmpty() && candidates.isEmpty()) { toast(readError); return; }
+                if (candidates.isEmpty()) {
+                    new AlertDialog.Builder(this).setTitle(year + "년 " + (month + 1) + "월 가져오기 결과")
+                            .setMessage("선택한 달의 받은 문자가 0건입니다. 월 선택을 확인해 주세요.\n\n"
+                                    + "RCS(채팅+) 메시지는 Android가 다른 앱에 공개하지 않아 읽을 수 없어요. 이 경우 문자 앱에서 '공유 → 카드핏'으로 가져와 주세요.")
+                            .setPositiveButton("확인", null).show();
+                    return;
+                }
+                showSmsCandidates(year, month, candidates, scanned, fxError);
+            });
+        }, "cardfit-sms-import").start();
     }
 
-    private boolean isApprovalSmsCandidate(String sender, String body) {
-        return BankNoticeParser.isCardApprovalOrCancellation(sender, body);
+    private void readSmsInbox(long from, long to, List<RawMessage> out) {
+        String[] columns = {"_id", "address", "body", "date"};
+        try (Cursor cursor = getContentResolver().query(android.provider.Telephony.Sms.Inbox.CONTENT_URI, columns,
+                "date >= ? AND date < ?", new String[]{String.valueOf(from), String.valueOf(to)}, "date DESC")) {
+            if (cursor != null) while (cursor.moveToNext()) {
+                out.add(new RawMessage("sms:" + cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getLong(3)));
+            }
+        }
+    }
+
+    /** Long card notices (LMS) and "[Web발신]" multipart texts are stored as MMS; their date column is in seconds. */
+    private void readMmsInbox(long from, long to, List<RawMessage> out) {
+        String[] columns = {"_id", "date"};
+        Cursor cursor;
+        try {
+            cursor = getContentResolver().query(android.net.Uri.parse("content://mms/inbox"), columns,
+                    "date >= ? AND date < ?", new String[]{String.valueOf(from / 1000), String.valueOf(to / 1000)}, "date DESC");
+        } catch (SecurityException e) { throw e; } catch (Exception e) { return; } // Some devices have no MMS provider.
+        if (cursor == null) return;
+        try (Cursor c = cursor) {
+            while (c.moveToNext()) {
+                String id = c.getString(0); long date = c.getLong(1) * 1000L;
+                String body = mmsText(id);
+                if (body.isEmpty()) continue;
+                out.add(new RawMessage("mms:" + id, mmsSender(id), body, date));
+            }
+        }
+    }
+
+    private String mmsText(String id) {
+        StringBuilder text = new StringBuilder();
+        try (Cursor part = getContentResolver().query(android.net.Uri.parse("content://mms/part"),
+                new String[]{"_id", "ct", "_data", "text"}, "mid = ?", new String[]{id}, null)) {
+            if (part != null) while (part.moveToNext()) {
+                if (!"text/plain".equals(part.getString(1))) continue;
+                String value;
+                if (part.getString(2) != null) {
+                    value = readMmsPart(part.getString(0));
+                } else value = part.getString(3);
+                if (value != null && !value.trim().isEmpty()) { if (text.length() > 0) text.append('\n'); text.append(value.trim()); }
+            }
+        } catch (Exception ignored) { }
+        return text.toString();
+    }
+
+    private String readMmsPart(String partId) {
+        try (java.io.InputStream in = getContentResolver().openInputStream(android.net.Uri.parse("content://mms/part/" + partId))) {
+            if (in == null) return "";
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(); byte[] buffer = new byte[4096]; int n;
+            while ((n = in.read(buffer)) != -1) bytes.write(buffer, 0, n);
+            return bytes.toString("UTF-8");
+        } catch (Exception e) { return ""; }
+    }
+
+    private String mmsSender(String id) {
+        try (Cursor addr = getContentResolver().query(android.net.Uri.parse("content://mms/" + id + "/addr"),
+                new String[]{"address"}, "type = 137", null, null)) { // 137 = PduHeaders.FROM
+            if (addr != null && addr.moveToFirst()) { String a = addr.getString(0); if (a != null && !a.contains("insert-address-token")) return a; }
+        } catch (Exception ignored) { }
+        return "";
     }
 
     private void applyUsdRates(List<SmsImportCandidate> candidates, TreeMap<String, Double> rates) {
         for (SmsImportCandidate candidate : candidates) {
-            FxRateRepository.applyUsdKrw(candidate.transaction, rates);
+            if (candidate.parsed) FxRateRepository.applyUsdKrw(candidate.transaction, rates);
         }
     }
 
-    private void showSmsCandidates(int year, int month, ArrayList<SmsImportCandidate> candidates, int scanned, String rateError) {
+    /** README: every message of the month is listed; recognized card approvals first and pre-selected. */
+    private void showSmsCandidates(int year, int month, ArrayList<SmsImportCandidate> unsorted, int scanned, String rateError) {
+        ArrayList<SmsImportCandidate> candidates = new ArrayList<>(unsorted);
+        Collections.sort(candidates, (x, y) -> {
+            int rx = x.parsed ? 0 : (x.approvalLike ? 1 : 2), ry = y.parsed ? 0 : (y.approvalLike ? 1 : 2);
+            if (rx != ry) return Integer.compare(rx, ry);
+            return Long.compare(y.transaction.dateMillis, x.transaction.dateMillis);
+        });
         String[] labels = new String[candidates.size()]; boolean[] checked = new boolean[candidates.size()];
+        int recognized = 0;
         for (int i = 0; i < candidates.size(); i++) {
             SmsImportCandidate item = candidates.get(i); LedgerTransaction t = item.transaction; CardAccount card = store.card(t.cardId);
             String dateLabel = new SimpleDateFormat("M/d HH:mm", Locale.KOREA).format(new java.util.Date(t.dateMillis));
-            String raw = item.body.replaceAll("\\s+", " ").trim(); if (raw.length() > 100) raw = raw.substring(0, 100) + "…";
+            String importedLabel = item.duplicate ? " · 이미 등록됨" : "";
+            String raw = item.body.replaceAll("\\s+", " ").replace("[Web발신]", "").trim(); if (raw.length() > 100) raw = raw.substring(0, 100) + "…";
             if (!item.parsed) {
-                labels[i] = dateLabel + " · " + item.address + " · 직접 확인 필요\n" + raw;
+                labels[i] = dateLabel + " · " + (item.address.isEmpty() ? "발신번호 없음" : item.address)
+                        + (item.approvalLike ? " · 승인 문자로 보이나 금액 미인식(직접 입력)" : " · 직접 입력") + "\n" + raw;
                 checked[i] = false;
                 continue;
             }
-            String amountLabel = t.amount == 0 && "USD".equals(t.foreignCurrency) ? String.format(Locale.KOREA, "USD %.2f · 환율 확인 필요", t.foreignAmount) : CardMath.won(Math.abs(t.amount));
+            recognized++;
+            String amountLabel = t.amount == 0 && "USD".equals(t.foreignCurrency) ? String.format(Locale.KOREA, "USD %.2f · 환율 확인 필요", Math.abs(t.foreignAmount))
+                    : (t.amount < 0 ? "취소 " : "") + CardMath.won(Math.abs(t.amount));
             String fxLabel = t.fxRate > 0 ? String.format(Locale.KOREA, " · USD %.2f × %.2f (%s)", Math.abs(t.foreignAmount), t.fxRate, t.fxRateDate) : "";
-            labels[i] = dateLabel + " · " + t.merchant + " · " + amountLabel + fxLabel
-                    + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : "") + (card == null ? " · 카드 미분류" : " · " + card.name) + "\n" + raw;
-            checked[i] = false;
+            labels[i] = "✔ " + dateLabel + " · " + t.merchant + " · " + amountLabel + fxLabel
+                    + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : "") + (card == null ? " · 카드 미분류" : " · " + card.name) + importedLabel + "\n" + raw;
+            checked[i] = !item.duplicate && t.amount != 0;
         }
-        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(year + "년 " + (month + 1) + "월 문자 " + candidates.size() + "건 선택")
+        String title = year + "년 " + (month + 1) + "월 문자 " + candidates.size() + "건 · 카드 승인 인식 " + recognized + "건";
+        if (!rateError.isEmpty()) toast("환율 조회 실패: " + rateError + " · 해외 승인은 직접 입력이 필요해요.");
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(title)
                 .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
                 .setNegativeButton("취소", null).setPositiveButton("선택 내역 가져오기", (d, w) -> {
                     int selectedCount = 0; for (boolean selected : checked) if (selected) selectedCount++;
@@ -574,19 +701,19 @@ public final class MainActivity extends Activity {
                     long now = System.currentTimeMillis(); List<CardAccount> beforeCards = store.cards(); List<LedgerTransaction> beforeTx = store.transactions();
                     long oldOverall = totalCardAmount(beforeCards, beforeTx, now); java.util.HashMap<String, Long> oldAmounts = new java.util.HashMap<>();
                     for (CardAccount card : beforeCards) oldAmounts.put(card.id, CardMath.currentAmount(card, beforeTx, now));
-                    int imported = 0, duplicates = 0, missingRate = 0, saveFailed = 0; ArrayList<SmsImportCandidate> manual = new ArrayList<>();
+                    int imported = 0, duplicates = 0, saveFailed = 0; ArrayList<SmsImportCandidate> manual = new ArrayList<>();
                     for (int i = 0; i < candidates.size(); i++) if (checked[i]) {
                         SmsImportCandidate item = candidates.get(i); LedgerTransaction candidate = item.transaction;
-                        if (!item.parsed || (candidate.cardId.isEmpty() && !store.cards().isEmpty())) { manual.add(item); continue; }
-                        if (candidate.amount == 0) { missingRate++; continue; }
                         if (alreadyImported(candidate, store.transactions())) { duplicates++; continue; }
+                        // Unrecognized text, a USD amount without a rate, or an unassigned card → confirm in the editor.
+                        if (!item.parsed || candidate.amount == 0 || (candidate.cardId.isEmpty() && !store.cards().isEmpty())) { manual.add(item); continue; }
                         if (store.addTransaction(candidate)) imported++; else saveFailed++;
                     }
-                    LedgerStore updated = new LedgerStore(this); List<LedgerTransaction> afterTx = updated.transactions();
+                    LedgerStore updated = new LedgerStore(this); store = updated; List<LedgerTransaction> afterTx = updated.transactions();
                     for (CardAccount card : updated.cards()) ThresholdNotifier.check(this, updated, card, oldAmounts.getOrDefault(card.id, 0L), CardMath.currentAmount(card, afterTx, now), now);
                     ThresholdNotifier.checkOverall(this, updated, oldOverall, totalCardAmount(updated.cards(), afterTx, now), now);
                     render();
-                    String summary = "선택 " + selectedCount + "건 · 자동 등록 " + imported + "건" + (manual.size() > 0 ? " · 직접 입력 필요 " + manual.size() + "건" : "") + (duplicates > 0 ? " · 중복 " + duplicates + "건" : "") + (missingRate > 0 ? " · 환율 확인 필요 " + missingRate + "건" : "") + (saveFailed > 0 ? " · 저장 실패 " + saveFailed + "건" : "");
+                    String summary = "선택 " + selectedCount + "건 · 자동 등록 " + imported + "건" + (manual.size() > 0 ? " · 확인 필요 " + manual.size() + "건" : "") + (duplicates > 0 ? " · 중복 " + duplicates + "건" : "") + (saveFailed > 0 ? " · 저장 실패 " + saveFailed + "건" : "");
                     toast(summary);
                     if (!manual.isEmpty()) editManualSmsCandidates(manual, 0);
                 });
@@ -596,25 +723,20 @@ public final class MainActivity extends Activity {
     private void editManualSmsCandidates(ArrayList<SmsImportCandidate> items, int index) {
         if (index >= items.size()) { render(); return; }
         SmsImportCandidate item = items.get(index);
-        new AlertDialog.Builder(this).setTitle("문자 내용을 직접 등록")
-                .setMessage(item.address + "\n" + CardMath.dateTime(item.transaction.dateMillis) + "\n\n" + item.body)
+        String reason = !item.parsed ? "금액을 인식하지 못한 문자예요." : item.transaction.amount == 0 ? "원화 금액(환율)을 확인해 주세요." : "사용한 카드를 선택해 주세요.";
+        new AlertDialog.Builder(this).setTitle("문자 내용 확인 (" + (index + 1) + "/" + items.size() + ")")
+                .setMessage(reason + "\n\n" + item.address + "\n" + CardMath.dateTime(item.transaction.dateMillis) + "\n\n" + item.body)
                 .setNegativeButton("건너뛰기", (d, w) -> editManualSmsCandidates(items, index + 1))
                 .setPositiveButton("내역 확인·수정", (d, w) -> {
-                    item.transaction.source = "문자 내역 가져오기"; item.transaction.memo = "";
+                    item.transaction.source = "문자 내역 가져오기";
+                    if (!item.parsed) item.transaction.memo = "";
                     if (item.transaction.merchant == null || item.transaction.merchant.isEmpty()) item.transaction.merchant = "문자 내역";
                     openTransactionEditor(item.transaction, LedgerTransaction.EXPENSE, () -> editManualSmsCandidates(items, index + 1), true);
                 }).show();
     }
+
     private boolean alreadyImported(LedgerTransaction candidate, List<LedgerTransaction> existing) {
-        if (candidate.fingerprint != null && !candidate.fingerprint.isEmpty()) {
-            for (LedgerTransaction item : existing) if (candidate.fingerprint.equals(item.fingerprint)) return true;
-            return false;
-        }
-        for (LedgerTransaction item : existing) {
-            if (candidate.amount == item.amount && candidate.cardId.equals(item.cardId) && candidate.merchant.equals(item.merchant)
-                    && Math.abs(candidate.dateMillis - item.dateMillis) <= 5 * 60 * 1000L) return true;
-        }
-        return false;
+        return CardNoticeListenerService.isDuplicate(candidate, existing);
     }
 
     private boolean isListenerEnabled() {
@@ -637,6 +759,7 @@ public final class MainActivity extends Activity {
         if (requestCode == REQUEST_NOTIFICATIONS) { store = new LedgerStore(this); checkCurrentUsageAlerts(); render(); }
         else if (requestCode == REQUEST_SMS_HISTORY) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) pickSmsImportMonth();
+            else if (!shouldShowRequestPermissionRationale(Manifest.permission.READ_SMS)) showSmsPermissionHelp();
             else toast("문자 권한이 없어 월별 내역을 가져오지 못했어요.");
         }
     }

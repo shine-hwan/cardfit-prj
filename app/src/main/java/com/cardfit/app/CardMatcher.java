@@ -2,10 +2,19 @@ package com.cardfit.app;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Assigns a card only when multiple SMS details support the same match. */
+/**
+ * Assigns a card only when SMS details support the match.
+ *
+ * Score: sender number +5, exact last 4 digits +4, masked digits such as "1*2*" consistent with the
+ * card's last 4 +3, issuer named at the start of the message +3, and +2 more when that issuer is
+ * unique among the registered cards. A card needs at least 5 and must beat every other card.
+ */
 public final class CardMatcher {
+    private static final Pattern MASKED_GROUP = Pattern.compile("(?<![0-9*＊xX])([0-9*＊xX]{4})(?![0-9*＊xX])");
+
     private CardMatcher() {}
 
     public static CardAccount match(List<CardAccount> cards, String sender, String content) {
@@ -13,15 +22,21 @@ public final class CardMatcher {
     }
 
     public static CardAccount match(List<CardAccount> cards, String sender, String content, boolean allowSingleCardFallback) {
+        if (cards == null || cards.isEmpty()) return null;
         String text = (sender == null ? "" : sender) + " " + (content == null ? "" : content);
-        String compactText = text.toLowerCase(Locale.KOREA).replaceAll("\\s+", "");
         String normalizedSender = normalize(sender);
         String senderDigits = normalizedSender.replaceAll("\\D", "");
+        String detectedIssuer = BankNoticeParser.issuer(content == null || content.isEmpty() ? text : content);
+        boolean issuerAtStart = BankNoticeParser.issuerNearStart(content == null ? text : content, detectedIssuer);
+
         CardAccount best = null; int bestScore = 0; boolean tied = false;
         for (CardAccount card : cards) {
             int score = 0;
             String four = card.lastFour == null ? "" : card.lastFour.replaceAll("\\D", "");
-            if (four.length() == 4 && Pattern.compile("(?<!\\d)" + Pattern.quote(four) + "(?!\\d)").matcher(text).find()) score += 4;
+            if (four.length() == 4) {
+                if (Pattern.compile("(?<!\\d)" + Pattern.quote(four) + "(?!\\d)").matcher(text).find()) score += 4;
+                else if (maskedMatches(text, four)) score += 3;
+            }
             String configuredSender = normalize(card.smsSender);
             if (!configuredSender.isEmpty()) {
                 String configuredDigits = configuredSender.replaceAll("\\D", "");
@@ -30,13 +45,10 @@ public final class CardMatcher {
                         && (configuredDigits.endsWith(senderDigits) || senderDigits.endsWith(configuredDigits)));
                 if (senderMatches) score += 5;
             }
-            String issuer = card.issuer == null ? "" : card.issuer.toLowerCase(Locale.KOREA).replaceAll("\\s+", "");
-            if (issuer.endsWith("카드")) issuer = issuer.substring(0, issuer.length() - 2);
-            String detectedIssuer = BankNoticeParser.issuer(text).toLowerCase(Locale.KOREA).replaceAll("\\s+", "");
-            boolean issuerMatches = !issuer.isEmpty() && compactText.contains(issuer);
-            if (!issuerMatches && !issuer.isEmpty() && !detectedIssuer.isEmpty())
-                issuerMatches = issuer.contains(detectedIssuer) || detectedIssuer.contains(issuer);
-            if (issuerMatches) score += 3;
+            if (issuerAtStart && sameIssuer(card.issuer, detectedIssuer)) {
+                score += 3;
+                if (uniqueIssuer(cards, detectedIssuer)) score += 2;
+            }
             if (score >= 5 && score > bestScore) { best = card; bestScore = score; tied = false; }
             else if (score >= 5 && score == bestScore) tied = true;
         }
@@ -44,7 +56,38 @@ public final class CardMatcher {
         return allowSingleCardFallback && cards.size() == 1 ? cards.get(0) : null;
     }
 
+    /** "1*2*", "**34", "12**" etc.: every visible digit must equal the card's digit at that position. */
+    private static boolean maskedMatches(String text, String four) {
+        Matcher m = MASKED_GROUP.matcher(text);
+        while (m.find()) {
+            String g = m.group(1);
+            int visible = 0; boolean ok = true; boolean masked = false;
+            for (int i = 0; i < 4; i++) {
+                char c = g.charAt(i);
+                if (Character.isDigit(c)) { visible++; if (c != four.charAt(i)) { ok = false; break; } }
+                else masked = true;
+            }
+            if (ok && masked && visible >= 2) return true;
+        }
+        return false;
+    }
+
+    private static boolean sameIssuer(String cardIssuer, String detected) {
+        if (detected == null || detected.isEmpty() || cardIssuer == null || cardIssuer.trim().isEmpty()) return false;
+        String fromCard = BankNoticeParser.issuer(cardIssuer);
+        if (!fromCard.isEmpty()) return fromCard.equals(detected);
+        String a = cardIssuer.toLowerCase(Locale.KOREA).replaceAll("\\s+|카드$", "");
+        String b = detected.toLowerCase(Locale.KOREA);
+        return !a.isEmpty() && (a.contains(b) || b.contains(a));
+    }
+
+    private static boolean uniqueIssuer(List<CardAccount> cards, String detected) {
+        int count = 0;
+        for (CardAccount card : cards) if (sameIssuer(card.issuer, detected)) count++;
+        return count == 1;
+    }
+
     private static String normalize(String value) {
-        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[\\s().-]", "").trim();
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[\\s().+-]", "").replaceFirst("^82", "0").trim();
     }
 }
