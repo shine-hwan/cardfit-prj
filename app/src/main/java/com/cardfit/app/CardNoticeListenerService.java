@@ -191,8 +191,9 @@ public final class CardNoticeListenerService extends NotificationListenerService
             if (!store.addTransaction(transaction)) return;
             LedgerStore updated = new LedgerStore(this);
             CardAccount fresh = updated.card(match.id);
-            if (fresh != null) ThresholdNotifier.check(this, updated, fresh, oldAmount,
-                    CardMath.currentAmount(fresh, updated.transactions(), now), now);
+            long newAmount = fresh == null ? oldAmount : CardMath.currentAmount(fresh, updated.transactions(), now);
+            ThresholdNotifier.notifyRegistered(this, fresh != null ? fresh : match, transaction, newAmount);
+            if (fresh != null) ThresholdNotifier.check(this, updated, fresh, oldAmount, newAmount, now);
             ThresholdNotifier.checkOverall(this, updated, oldOverall, overallAmount(updated.cards(), updated.transactions()), now);
         }
     }

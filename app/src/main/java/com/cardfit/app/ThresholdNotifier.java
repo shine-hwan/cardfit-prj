@@ -35,6 +35,37 @@ public final class ThresholdNotifier {
                 new boolean[]{store.globalAlert80(), store.globalAlert90(), store.globalAlert100()}, oldAmount, newAmount);
     }
 
+    public static final String CHANNEL_REGISTERED = "card_registered";
+
+    /** "삼성 · 80,000원 자동 등록" notice after a card approval/cancellation message was saved automatically. */
+    public static void notifyRegistered(Context context, CardAccount card, LedgerTransaction t, long currentAmount) {
+        if (card == null || t == null) return;
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return;
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(
+                new NotificationChannel(CHANNEL_REGISTERED, "문자 자동 등록 알림", NotificationManager.IMPORTANCE_DEFAULT));
+        boolean cancel = t.amount < 0;
+        String amount = t.amount == 0 && t.foreignAmount != 0
+                ? String.format(java.util.Locale.KOREA, "USD %,.2f (환율 확인 필요)", Math.abs(t.foreignAmount)) : CardMath.won(Math.abs(t.amount));
+        String title = card.name + " · " + (cancel ? "취소 " : "") + amount + " 자동 등록";
+        String detail = t.merchant + " · " + CardMath.dateTime(t.dateMillis)
+                + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : cancel ? "" : " · 일시불");
+        String usage = "이번 결제 예정 " + CardMath.won(currentAmount)
+                + (card.monthlyLimit > 0 ? " / 한도 " + CardMath.won(card.monthlyLimit) + " (" + CardMath.usagePercent(currentAmount, card.monthlyLimit) + "%)" : "");
+        android.content.Intent open = new android.content.Intent(context, MainActivity.class)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        android.app.PendingIntent tap = android.app.PendingIntent.getActivity(context, 0, open,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(context, CHANNEL_REGISTERED) : new Notification.Builder(context);
+        builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(title).setContentText(detail)
+                .setStyle(new Notification.BigTextStyle().bigText(detail + "\n" + usage))
+                .setContentIntent(tap).setAutoCancel(true).setWhen(System.currentTimeMillis()).setShowWhen(true);
+        if (Build.VERSION.SDK_INT < 26) builder.setPriority(Notification.PRIORITY_DEFAULT);
+        manager.notify(("registered|" + t.id).hashCode(), builder.build());
+    }
+
     private static Calendar calendarAt(long millis) { Calendar calendar = Calendar.getInstance(); calendar.setTimeInMillis(millis); return calendar; }
 
     private static void checkBudget(Context context, LedgerStore store, String id, String cycleKey, String name,
