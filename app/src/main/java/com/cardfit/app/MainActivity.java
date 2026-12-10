@@ -245,7 +245,7 @@ public final class MainActivity extends Activity {
         meter.setProgressTintList(android.content.res.ColorStateList.valueOf(color(pct >= 100 ? "#E66D78" : pct >= 80 ? "#F1A64E" : "#6758E0")));
         meter.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(color("#EEF0F5")));
         box.addView(meter, margin(0, 5, 0, 7));
-        box.addView(text("이번 달 사용 기간 " + CardMath.periodLabel(c, now) + "  ·  다음 달 " + c.paymentDay + "일 결제", 10, "#777B8D", false));
+        box.addView(text("이번 사용 기간 " + CardMath.periodLabel(c, now) + "  ·  " + CardMath.paymentDateLabel(c, now) + " 결제", 10, "#777B8D", false));
         long installment = activeInstallmentTotal(c, tx, now);
         box.addView(text("알림 " + thresholdsLabel(c) + "  ·  할부 월 납입액 " + CardMath.won(installment) + " 포함", 10, "#777B8D", false), margin(0, 4, 0, 0));
         box.setOnClickListener(v -> openCardEditor(c)); return box;
@@ -317,14 +317,35 @@ public final class MainActivity extends Activity {
         EditText name = field("카드 이름", card.name, InputType.TYPE_CLASS_TEXT);
         EditText last4 = field("카드 번호 끝 4자리 (선택)", card.lastFour, InputType.TYPE_CLASS_NUMBER); last4.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4)});
         EditText smsSender = field("승인 문자 발신번호 (선택, 예: 1588-1234)", card.smsSender, InputType.TYPE_CLASS_PHONE);
-        EditText limit = field("월 상한액 (원)", card.monthlyLimit > 0 ? String.valueOf(card.monthlyLimit) : "", InputType.TYPE_CLASS_NUMBER);
+        EditText limit = moneyField("월 상한액 (원, 예: 1,000,000)", card.monthlyLimit);
+        EditText periodStart = field("사용 기간 시작일 (1–31)", String.valueOf(CardMath.startDay(card)), InputType.TYPE_CLASS_NUMBER);
+        periodStart.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2)});
         EditText payment = field("매월 결제일 (1–31)", String.valueOf(card.paymentDay), InputType.TYPE_CLASS_NUMBER);
+        payment.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2)});
         CheckBox a80 = check("80% 도달 알림", card.alert80), a90 = check("90% 도달 알림", card.alert90), a100 = check("100% 도달 알림", card.alert100);
         addField(form, "카드사", issuer); addField(form, "카드 별칭", name); addField(form, "문자 매칭용 끝 4자리", last4);
         addField(form, "승인 문자 발신번호", smsSender);
         addField(form, "카드별 월 결제 한도", limit);
-        form.addView(text("사용액은 매월 1일~말일로 집계하고, 다음 달 결제일에 결제하는 기준입니다.", 10, "#707589", false), margin(0, 7, 0, 3));
-        addField(form, "매월 결제일 (다음 달)", payment);
+        addField(form, "사용 기간 시작일", periodStart);
+        TextView periodHint = text("", 10, "#707589", false);
+        form.addView(periodHint, margin(0, 5, 0, 3));
+        addField(form, "결제일 (사용 기간이 끝난 다음 달)", payment);
+        Runnable updatePeriodHint = () -> {
+            int s; try { s = Integer.parseInt(value(periodStart)); } catch (Exception e) { s = 0; }
+            if (s < 1 || s > 31) { periodHint.setText("사용 기간 시작일을 1–31 사이로 입력해 주세요. 카드사 이용대금명세서의 이용기간 시작일과 같게 맞추면 돼요."); return; }
+            CardAccount preview = new CardAccount(); preview.periodStartDay = s;
+            try { preview.paymentDay = Integer.parseInt(value(payment)); } catch (Exception ignored) { }
+            long now = System.currentTimeMillis();
+            periodHint.setText("사용 기간: " + CardMath.periodRule(s) + "\n이번 기간 " + CardMath.periodLabel(preview, now)
+                    + " 사용액을 합산하고, " + CardMath.paymentDateLabel(preview, now) + "에 결제하는 기준으로 계산해요.");
+        };
+        android.text.TextWatcher periodWatcher = new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void afterTextChanged(android.text.Editable e) { updatePeriodHint.run(); }
+        };
+        periodStart.addTextChangedListener(periodWatcher); payment.addTextChangedListener(periodWatcher);
+        updatePeriodHint.run();
         form.addView(text("한도 알림 기준", 12, "#44485C", true), margin(0, 7, 0, 2)); form.addView(a80); form.addView(a90); form.addView(a100);
         ScrollView sc = new ScrollView(this); sc.addView(form); sc.setFillViewport(true);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(existing == null ? "카드 등록" : "카드 설정")
@@ -336,8 +357,10 @@ public final class MainActivity extends Activity {
                     card.issuer = value(issuer); card.name = value(name); card.lastFour = value(last4); card.smsSender = value(smsSender);
                     if (card.issuer.isEmpty() || card.name.isEmpty()) throw new IllegalArgumentException("카드사와 카드 이름을 입력해 주세요.");
                     if (!card.lastFour.isEmpty() && card.lastFour.length() != 4) throw new IllegalArgumentException("카드 번호는 끝 4자리를 입력해 주세요.");
-                    card.monthlyLimit = Long.parseLong(value(limit).replace(",", "")); if (card.monthlyLimit <= 0) throw new IllegalArgumentException("월 상한액은 1원 이상이어야 해요.");
-                    card.periodStartDay = 1; card.periodEndDay = 31; card.paymentDay = day(payment, "다음 달 결제일");
+                    card.monthlyLimit = moneyValue(limit); if (card.monthlyLimit <= 0) throw new IllegalArgumentException("월 상한액은 1원 이상이어야 해요.");
+                    card.periodStartDay = day(periodStart, "사용 기간 시작일");
+                    card.periodEndDay = card.periodStartDay == 1 ? 31 : card.periodStartDay - 1;
+                    card.paymentDay = day(payment, "결제일");
                     card.alert80 = a80.isChecked(); card.alert90 = a90.isChecked(); card.alert100 = a100.isChecked();
                     if (!store.saveCard(card)) throw new IllegalArgumentException("저장에 실패했어요.");
                     dialog.dismiss(); checkCurrentUsageAlerts(); render(); toast("카드 설정을 저장했어요.");
@@ -352,7 +375,7 @@ public final class MainActivity extends Activity {
 
     private void openGlobalLimitEditor() {
         LinearLayout form = form();
-        EditText limit = field("전체 카드 월 결제 한도 (0 또는 공란은 끔)", store.globalMonthlyLimit() > 0 ? String.valueOf(store.globalMonthlyLimit()) : "", InputType.TYPE_CLASS_NUMBER);
+        EditText limit = moneyField("전체 카드 월 결제 한도 (0 또는 공란은 끔)", store.globalMonthlyLimit());
         CheckBox a80 = check("전체 80% 알림", store.globalAlert80()), a90 = check("전체 90% 알림", store.globalAlert90()), a100 = check("전체 100% 알림", store.globalAlert100());
         form.addView(text("카드별 다음 결제 예정액을 합산해 적용합니다. 할부 월 납입액도 포함됩니다.", 11, "#707589", false), margin(0, 0, 0, 9));
         addField(form, "전체 월 한도", limit); form.addView(a80); form.addView(a90); form.addView(a100);
@@ -360,7 +383,7 @@ public final class MainActivity extends Activity {
                 .setView(form).setNegativeButton("취소", null).setPositiveButton("저장", null).create();
         dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
             try {
-                String raw = value(limit).replace(",", ""); long amount = raw.isEmpty() ? 0 : Long.parseLong(raw);
+                long amount = moneyValue(limit);
                 if (amount < 0) throw new IllegalArgumentException("한도는 0원 이상 입력해 주세요.");
                 if (!store.saveGlobalLimit(amount, a80.isChecked(), a90.isChecked(), a100.isChecked())) throw new IllegalArgumentException("한도를 저장하지 못했습니다.");
                 dialog.dismiss(); checkCurrentUsageAlerts(); render(); toast(amount == 0 ? "전체 결제 한도를 껐어요." : "전체 결제 한도를 저장했어요.");
@@ -483,6 +506,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openMonthlySmsImport() {
+        if (!hasImportableCards()) return;
         if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
             new AlertDialog.Builder(this).setTitle("문자 내역 접근")
                     .setMessage("선택한 달의 받은 문자(SMS·장문 LMS/MMS) 전체를 목록에 표시합니다. 사용자가 선택한 문자만 거래로 등록하며, 본문은 이 기기에서만 처리하고 저장하지 않습니다. 문자 읽기 권한을 허용할까요?")
@@ -491,6 +515,26 @@ public final class MainActivity extends Activity {
             return;
         }
         pickSmsImportMonth();
+    }
+
+    /** Import works only from registered cards with a card company and last 4 digits. */
+    private boolean hasImportableCards() {
+        List<CardAccount> cards = store.cards();
+        if (cards.isEmpty()) {
+            new AlertDialog.Builder(this).setTitle("등록된 카드가 없어요")
+                    .setMessage("문자는 등록된 카드의 카드사와 끝 4자리로 찾아서 불러와요. 카드 탭에서 카드를 먼저 등록해 주세요.")
+                    .setPositiveButton("확인", null).show();
+            return false;
+        }
+        int usable = 0;
+        for (CardAccount c : cards) if (!c.issuer.trim().isEmpty() && c.lastFour.replaceAll("\\D", "").length() == 4) usable++;
+        if (usable == 0) {
+            new AlertDialog.Builder(this).setTitle("카드 정보를 채워 주세요")
+                    .setMessage("등록된 카드에 카드사와 끝 4자리가 모두 있어야 승인 문자를 찾을 수 있어요. 카드 탭에서 카드사와 끝 4자리를 입력해 주세요.")
+                    .setPositiveButton("확인", null).show();
+            return false;
+        }
+        return true;
     }
 
     /** Android 13+ blocks READ_SMS for sideloaded APKs until "제한된 설정 허용" is turned on in App info. */
@@ -535,6 +579,7 @@ public final class MainActivity extends Activity {
     }
 
     private void loadSmsForMonth(int year, int month) {
+        if (!hasImportableCards()) return;
         Calendar start = Calendar.getInstance(); start.clear(); start.set(year, month, 1);
         Calendar end = (Calendar) start.clone(); end.add(Calendar.MONTH, 1);
         long from = start.getTimeInMillis(), to = end.getTimeInMillis();
@@ -553,22 +598,24 @@ public final class MainActivity extends Activity {
 
             ArrayList<SmsImportCandidate> candidates = new ArrayList<>();
             boolean needsFx = false;
+            int otherMessages = 0;
             for (RawMessage m : messages) {
-                boolean approvalLike = BankNoticeParser.isMonthlyCardApprovalCandidate(m.address, m.body);
-                CardAccount matched = CardMatcher.match(registeredCards, m.address, m.body, true);
-                boolean configuredSender = CardMatcher.match(registeredCards, m.address, m.body, false) != null;
-                LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, configuredSender);
+                // Only messages naming a registered card's issuer and last 4 digits are imported.
+                CardAccount matched = CardMatcher.matchRegistered(registeredCards, m.address, m.body);
+                if (matched == null) { otherMessages++; continue; }
+                LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, true);
                 boolean parsed = transaction != null;
+                if (!parsed && !BankNoticeParser.isMonthlyCardApprovalCandidate(m.address, m.body)) { otherMessages++; continue; }
                 if (transaction == null) {
                     transaction = new LedgerTransaction(); transaction.kind = LedgerTransaction.EXPENSE;
-                    transaction.amount = 0; transaction.dateMillis = m.date; transaction.merchant = m.address;
+                    transaction.amount = 0; transaction.dateMillis = m.date; transaction.merchant = matched.name;
                     transaction.fingerprint = "sms-history:" + m.key;
                 }
                 transaction.source = "문자 내역 가져오기";
                 transaction.memo = parsed ? "문자 승인 자동 등록" : "";
-                transaction.cardId = parsed && matched != null ? matched.id : "";
+                transaction.cardId = matched.id;
                 if (parsed && "USD".equals(transaction.foreignCurrency) && transaction.amount == 0) needsFx = true;
-                SmsImportCandidate candidate = new SmsImportCandidate(transaction, m.address, m.body, parsed, approvalLike || parsed);
+                SmsImportCandidate candidate = new SmsImportCandidate(transaction, m.address, m.body, parsed, true);
                 candidate.duplicate = parsed && CardNoticeListenerService.isDuplicate(transaction, existing);
                 candidates.add(candidate);
             }
@@ -583,9 +630,11 @@ public final class MainActivity extends Activity {
                 if ("permission".equals(readError)) { showSmsPermissionHelp(); return; }
                 if (!readError.isEmpty() && candidates.isEmpty()) { toast(readError); return; }
                 if (candidates.isEmpty()) {
+                    String reason = scanned == 0
+                            ? "선택한 달의 받은 문자가 0건입니다. 월 선택을 확인해 주세요."
+                            : "선택한 달의 문자 " + scanned + "건 중 등록된 카드(카드사 + 끝 4자리)의 승인 문자가 없어요. 카드 탭의 카드사·끝 4자리가 문자와 같은지 확인해 주세요.";
                     new AlertDialog.Builder(this).setTitle(year + "년 " + (month + 1) + "월 가져오기 결과")
-                            .setMessage("선택한 달의 받은 문자가 0건입니다. 월 선택을 확인해 주세요.\n\n"
-                                    + "RCS(채팅+) 메시지는 Android가 다른 앱에 공개하지 않아 읽을 수 없어요. 이 경우 문자 앱에서 '공유 → 카드핏'으로 가져와 주세요.")
+                            .setMessage(reason + "\n\nRCS(채팅+) 메시지는 Android가 다른 앱에 공개하지 않아 읽을 수 없어요. 이 경우 문자 앱에서 '공유 → 카드핏'으로 가져와 주세요.")
                             .setPositiveButton("확인", null).show();
                     return;
                 }
@@ -678,8 +727,7 @@ public final class MainActivity extends Activity {
             String importedLabel = item.duplicate ? " · 이미 등록됨" : "";
             String raw = item.body.replaceAll("\\s+", " ").replace("[Web발신]", "").trim(); if (raw.length() > 100) raw = raw.substring(0, 100) + "…";
             if (!item.parsed) {
-                labels[i] = dateLabel + " · " + (item.address.isEmpty() ? "발신번호 없음" : item.address)
-                        + (item.approvalLike ? " · 승인 문자로 보이나 금액 미인식(직접 입력)" : " · 직접 입력") + "\n" + raw;
+                labels[i] = dateLabel + " · " + (card == null ? "" : card.name + " · ") + "금액 미인식(직접 입력)" + importedLabel + "\n" + raw;
                 checked[i] = false;
                 continue;
             }
@@ -688,13 +736,39 @@ public final class MainActivity extends Activity {
                     : (t.amount < 0 ? "취소 " : "") + CardMath.won(Math.abs(t.amount));
             String fxLabel = t.fxRate > 0 ? String.format(Locale.KOREA, " · USD %.2f × %.2f (%s)", Math.abs(t.foreignAmount), t.fxRate, t.fxRateDate) : "";
             labels[i] = "✔ " + dateLabel + " · " + t.merchant + " · " + amountLabel + fxLabel
-                    + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : "") + (card == null ? " · 카드 미분류" : " · " + card.name) + importedLabel + "\n" + raw;
+                    + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : "") + (card == null ? "" : " · " + card.name) + importedLabel + "\n" + raw;
             checked[i] = !item.duplicate && t.amount != 0;
         }
-        String title = year + "년 " + (month + 1) + "월 문자 " + candidates.size() + "건 · 카드 승인 인식 " + recognized + "건";
-        if (!rateError.isEmpty()) toast("환율 조회 실패: " + rateError + " · 해외 승인은 직접 입력이 필요해요.");
-        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(title)
-                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+        String title = year + "년 " + (month + 1) + "월 등록 카드 승인 문자 " + candidates.size() + "건";
+        if (!rateError.isEmpty()) toast("환율 조회 실패: " + rateError + " · 해외 승인은 원화 금액을 직접 확인해 주세요.");
+
+        // Title row with a 전체 선택 / 전체 해제 checkbox.
+        LinearLayout header = new LinearLayout(this); header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(dp(22), dp(18), dp(22), dp(4));
+        TextView titleView = text(title, 16, "#1F2430", true);
+        header.addView(titleView);
+        TextView subtitle = text("인식 " + recognized + "건 · 체크한 문자만 등록돼요", 12, "#6B7280", false);
+        header.addView(subtitle, margin(0, 2, 0, 6));
+        CheckBox selectAll = new CheckBox(this); selectAll.setText("전체 선택");
+        header.addView(selectAll);
+        boolean[] syncing = {false};
+        Runnable refreshSelectAll = () -> {
+            boolean all = checked.length > 0; for (boolean c : checked) if (!c) { all = false; break; }
+            syncing[0] = true; selectAll.setChecked(all); selectAll.setText(all ? "전체 해제" : "전체 선택"); syncing[0] = false;
+        };
+        refreshSelectAll.run();
+        AlertDialog[] dialogRef = new AlertDialog[1];
+        selectAll.setOnCheckedChangeListener((button, isChecked) -> {
+            if (syncing[0]) return;
+            for (int i = 0; i < checked.length; i++) {
+                checked[i] = isChecked;
+                if (dialogRef[0] != null) dialogRef[0].getListView().setItemChecked(i, isChecked);
+            }
+            selectAll.setText(isChecked ? "전체 해제" : "전체 선택");
+        });
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setCustomTitle(header)
+                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> { checked[which] = isChecked; refreshSelectAll.run(); })
                 .setNegativeButton("취소", null).setPositiveButton("선택 내역 가져오기", (d, w) -> {
                     int selectedCount = 0; for (boolean selected : checked) if (selected) selectedCount++;
                     if (selectedCount == 0) { toast("가져올 문자를 먼저 선택해 주세요."); return; }
@@ -717,7 +791,7 @@ public final class MainActivity extends Activity {
                     toast(summary);
                     if (!manual.isEmpty()) editManualSmsCandidates(manual, 0);
                 });
-        builder.create().show();
+        dialogRef[0] = builder.create(); dialogRef[0].show();
     }
 
     private void editManualSmsCandidates(ArrayList<SmsImportCandidate> items, int index) {
@@ -778,6 +852,38 @@ public final class MainActivity extends Activity {
         int d = Integer.parseInt(value(field)); if (d < 1 || d > 31) throw new IllegalArgumentException(label + "은 1–31 사이로 입력해 주세요."); return d;
     }
     private String value(EditText e) { return e.getText().toString().trim(); }
+    /** Number field that shows thousands separators while typing (1,000,000). */
+    private EditText moneyField(String hint, long amount) {
+        EditText e = field(hint, amount > 0 ? java.text.NumberFormat.getNumberInstance(Locale.KOREA).format(amount) : "", InputType.TYPE_CLASS_NUMBER);
+        e.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789,"));
+        e.addTextChangedListener(new android.text.TextWatcher() {
+            boolean editing;
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void afterTextChanged(android.text.Editable text) {
+                if (editing) return;
+                String digits = text.toString().replaceAll("[^0-9]", "");
+                if (digits.length() > 13) digits = digits.substring(0, 13);
+                String formatted = digits.isEmpty() ? "" : java.text.NumberFormat.getNumberInstance(Locale.KOREA).format(Long.parseLong(digits));
+                if (formatted.equals(text.toString())) return;
+                // Keep the cursor after the same number of digits it was after before formatting.
+                int cursor = e.getSelectionEnd(); int digitsBefore = 0;
+                for (int i = 0; i < Math.min(cursor, text.length()); i++) if (Character.isDigit(text.charAt(i))) digitsBefore++;
+                editing = true; text.replace(0, text.length(), formatted); editing = false;
+                int pos = 0, seen = 0;
+                while (pos < formatted.length() && seen < digitsBefore) { if (Character.isDigit(formatted.charAt(pos))) seen++; pos++; }
+                e.setSelection(Math.min(pos, formatted.length()));
+            }
+        });
+        return e;
+    }
+
+    private long moneyValue(EditText e) {
+        String digits = value(e).replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return 0;
+        return Long.parseLong(digits);
+    }
+
     private EditText field(String hint, String value, int inputType) {
         EditText e = new EditText(this); e.setSingleLine(true); e.setHint(hint); e.setText(value); e.setInputType(inputType); e.setTextSize(14);
         e.setPadding(dp(12), dp(8), dp(12), dp(8)); e.setBackground(round("#F5F6FA", 11)); return e;

@@ -40,25 +40,38 @@ public final class CardNoticeListenerService extends NotificationListenerService
 
     private void handle(IncomingMessage message) {
         if (message.text.isEmpty()) return;
+        // Only messages for a registered card (issuer + last 4 digits) are registered.
+        List<CardAccount> cards = new LedgerStore(this).cards();
+        if (cards.isEmpty()) return;
+        CardAccount card = CardMatcher.matchRegistered(cards, message.sender, message.text);
+        if (card == null) return;
         if (!BankNoticeParser.isCardApprovalOrCancellation(message.sender, message.text)) return;
-        LedgerTransaction transaction = BankNoticeParser.parse("notification", message.sender, message.text, message.time);
+        LedgerTransaction transaction = BankNoticeParser.parseHistory(message.sender, message.text, message.time, true);
         // Unsupported formats are not stored: the user can share the message to CardFit instead (see README).
         if (transaction == null) return;
+        transaction.source = "문자 자동";
+        transaction.cardId = card.id;
 
         if (transaction.amount == 0 && "USD".equals(transaction.foreignCurrency)) {
-            transaction.memo = String.format(Locale.KOREA, "환율 확인 필요 · USD %.2f", Math.abs(transaction.foreignAmount));
+            // USD → KRW at the approval-date reference rate, then register in won.
             LedgerTransaction pending = transaction;
             new Thread(() -> {
-                try {
-                    Calendar day = Calendar.getInstance(); day.setTimeInMillis(pending.dateMillis);
-                    TreeMap<String, Double> rates = FxRateRepository.usdKrwForMonth(day.get(Calendar.YEAR), day.get(Calendar.MONTH));
-                    FxRateRepository.applyUsdKrw(pending, rates);
-                } catch (Exception ignored) { /* Keep it as an editable zero-amount transaction if FX is unavailable. */ }
-                saveTransaction(message.sender, message.text, pending);
+                boolean converted = false;
+                for (int attempt = 0; attempt < 3 && !converted; attempt++) {
+                    try {
+                        Calendar day = Calendar.getInstance(); day.setTimeInMillis(pending.dateMillis);
+                        TreeMap<String, Double> rates = FxRateRepository.usdKrwForMonth(day.get(Calendar.YEAR), day.get(Calendar.MONTH));
+                        converted = FxRateRepository.applyUsdKrw(pending, rates);
+                    } catch (Exception e) {
+                        try { Thread.sleep(5000L * (attempt + 1)); } catch (InterruptedException ignored) { return; }
+                    }
+                }
+                if (!converted) pending.memo = String.format(Locale.KOREA, "환율 확인 필요 · USD %.2f (원화 금액을 입력해 주세요)", Math.abs(pending.foreignAmount));
+                saveTransaction(card.id, pending);
             }, "cardfit-usd-rate").start();
             return;
         }
-        saveTransaction(message.sender, message.text, transaction);
+        saveTransaction(card.id, transaction);
     }
 
     /**
@@ -103,24 +116,23 @@ public final class CardNoticeListenerService extends NotificationListenerService
 
     private static String text(CharSequence value) { return value == null ? "" : value.toString().trim(); }
 
-    private void saveTransaction(String sender, String message, LedgerTransaction transaction) {
+    private void saveTransaction(String cardId, LedgerTransaction transaction) {
         synchronized (CardNoticeListenerService.class) {
             LedgerStore store = new LedgerStore(this);
+            CardAccount match = store.card(cardId);
+            if (match == null) return; // Card was deleted meanwhile.
             List<CardAccount> cards = store.cards();
-            CardAccount match = CardMatcher.match(cards, sender, message);
-            if (match != null) transaction.cardId = match.id;
+            transaction.cardId = match.id;
             if (isDuplicate(transaction, store.transactions())) return;
 
             long now = System.currentTimeMillis();
-            long oldAmount = match == null ? 0 : CardMath.currentAmount(match, store.transactions(), now);
+            long oldAmount = CardMath.currentAmount(match, store.transactions(), now);
             long oldOverall = overallAmount(cards, store.transactions());
             if (!store.addTransaction(transaction)) return;
             LedgerStore updated = new LedgerStore(this);
-            if (match != null) {
-                CardAccount fresh = updated.card(match.id);
-                if (fresh != null) ThresholdNotifier.check(this, updated, fresh, oldAmount,
-                        CardMath.currentAmount(fresh, updated.transactions(), now), now);
-            }
+            CardAccount fresh = updated.card(match.id);
+            if (fresh != null) ThresholdNotifier.check(this, updated, fresh, oldAmount,
+                    CardMath.currentAmount(fresh, updated.transactions(), now), now);
             ThresholdNotifier.checkOverall(this, updated, oldOverall, overallAmount(updated.cards(), updated.transactions()), now);
         }
     }

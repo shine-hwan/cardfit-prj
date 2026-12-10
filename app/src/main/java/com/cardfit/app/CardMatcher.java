@@ -56,6 +56,43 @@ public final class CardMatcher {
         return allowSingleCardFallback && cards.size() == 1 ? cards.get(0) : null;
     }
 
+    /**
+     * Strict rule for auto-registration and monthly import: the message must name the card's issuer
+     * (at the start of the message) AND show the card's last 4 digits — exactly, or masked like "1*2*"
+     * with every visible digit in place. Sender numbers are not used. Returns null when no registered
+     * card qualifies, or when more than one does (ambiguous).
+     */
+    public static CardAccount matchRegistered(List<CardAccount> cards, String sender, String content) {
+        if (cards == null || cards.isEmpty()) return null;
+        String body = content == null ? "" : content;
+        String text = (sender == null ? "" : sender) + "\n" + body;
+        String detectedIssuer = BankNoticeParser.issuer(body);
+        boolean atStart = BankNoticeParser.issuerNearStart(body, detectedIssuer);
+        if (detectedIssuer.isEmpty() || !atStart) {
+            // Some message apps put the card company in the sender name instead of the body.
+            detectedIssuer = BankNoticeParser.issuer(text);
+            atStart = BankNoticeParser.issuerNearStart(text, detectedIssuer);
+        }
+        if (detectedIssuer.isEmpty() || !atStart) return null;
+
+        CardAccount found = null; int exactHits = 0, maskedHits = 0; CardAccount exactCard = null;
+        for (CardAccount card : cards) {
+            if (!sameIssuer(card.issuer, detectedIssuer)) continue;
+            String four = card.lastFour == null ? "" : card.lastFour.replaceAll("\\D", "");
+            if (four.length() != 4) continue;
+            if (exactLastFour(text, four)) { exactHits++; exactCard = card; }
+            else if (maskedMatches(text, four)) { maskedHits++; found = card; }
+        }
+        if (exactHits == 1) return exactCard;
+        if (exactHits == 0 && maskedHits == 1) return found;
+        return null;
+    }
+
+    /** The 4 digits standing alone — not part of a longer number, an amount ("1,234원") or a time. */
+    private static boolean exactLastFour(String text, String four) {
+        return Pattern.compile("(?<![\\d,.:])" + Pattern.quote(four) + "(?![\\d,.:])(?!\\s*원)").matcher(text).find();
+    }
+
     /** "1*2*", "**34", "12**" etc.: every visible digit must equal the card's digit at that position. */
     private static boolean maskedMatches(String text, String four) {
         Matcher m = MASKED_GROUP.matcher(text);

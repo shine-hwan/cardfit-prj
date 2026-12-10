@@ -7,35 +7,69 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
-/** Maps each calendar month's card usage to the following month's payment date. */
+/**
+ * Usage periods per card. A card's period starts on {@code periodStartDay} and runs to the day before
+ * that date next month (start day 1 → the 1st to the last day of the month). A period is billed on
+ * {@code paymentDay} of the month after the period ends:
+ *   start 1  : 12.1 – 12.31  → paid in January
+ *   start 14 : 11.14 – 12.13 → paid in January
+ * A start day past the month's last day (e.g. 31 in February) falls on that month's last day.
+ */
 public final class CardMath {
     private CardMath() {}
     public static String won(long amount) { return NumberFormat.getNumberInstance(Locale.KOREA).format(amount) + "원"; }
 
-    /** This month's spending is always scheduled for payment next month. */
-    public static Calendar paymentMonthForNow(CardAccount card, long now) {
-        Calendar month = Calendar.getInstance(); month.setTimeInMillis(now); zeroTime(month); month.set(Calendar.DAY_OF_MONTH, 1);
-        month.add(Calendar.MONTH, 1);
+    static int startDay(CardAccount card) {
+        int d = card == null ? 1 : card.periodStartDay;
+        return Math.max(1, Math.min(31, d));
+    }
+
+    /** Months between a period's start month and its payment month. */
+    private static int paymentLag(CardAccount card) { return startDay(card) == 1 ? 1 : 2; }
+
+    private static int effectiveStart(Calendar month, CardAccount card) {
+        return Math.min(startDay(card), month.getActualMaximum(Calendar.DAY_OF_MONTH));
+    }
+
+    /** First day (00:00) of the month in which the usage period containing {@code millis} starts. */
+    static Calendar periodStartMonth(long millis, CardAccount card) {
+        Calendar day = Calendar.getInstance(); day.setTimeInMillis(millis);
+        Calendar month = (Calendar) day.clone(); zeroTime(month); month.set(Calendar.DAY_OF_MONTH, 1);
+        if (day.get(Calendar.DAY_OF_MONTH) < effectiveStart(month, card)) month.add(Calendar.MONTH, -1);
         return month;
     }
 
-    /** Every transaction belongs to the next month's payment cycle. */
+    /** Payment month of the usage period that contains now (the current period). */
+    public static Calendar paymentMonthForNow(CardAccount card, long now) {
+        return paymentMonthForTransaction(now, card);
+    }
+
+    /** Payment month of the usage period that contains the transaction date. */
     public static Calendar paymentMonthForTransaction(long millis, CardAccount card) {
-        Calendar month = Calendar.getInstance(); month.setTimeInMillis(millis); zeroTime(month); month.set(Calendar.DAY_OF_MONTH, 1);
-        month.add(Calendar.MONTH, 1);
+        Calendar month = periodStartMonth(millis, card);
+        month.add(Calendar.MONTH, paymentLag(card));
         return month;
     }
 
     public static Calendar periodStartForPaymentMonth(Calendar paymentMonth, CardAccount card) {
-        Calendar start = (Calendar) paymentMonth.clone(); start.add(Calendar.MONTH, -1); start.set(Calendar.DAY_OF_MONTH, 1);
-        zeroTime(start); return start;
+        Calendar start = (Calendar) paymentMonth.clone(); zeroTime(start); start.set(Calendar.DAY_OF_MONTH, 1);
+        start.add(Calendar.MONTH, -paymentLag(card));
+        start.set(Calendar.DAY_OF_MONTH, effectiveStart(start, card));
+        return start;
     }
 
     public static Calendar periodEndForPaymentMonth(Calendar paymentMonth, CardAccount card) {
-        Calendar end = (Calendar) paymentMonth.clone(); end.add(Calendar.MONTH, -1);
-        end.set(Calendar.DAY_OF_MONTH, end.getActualMaximum(Calendar.DAY_OF_MONTH));
-        end.set(Calendar.HOUR_OF_DAY, 23); end.set(Calendar.MINUTE, 59); end.set(Calendar.SECOND, 59); end.set(Calendar.MILLISECOND, 999);
+        Calendar nextStartMonth = (Calendar) paymentMonth.clone(); zeroTime(nextStartMonth); nextStartMonth.set(Calendar.DAY_OF_MONTH, 1);
+        nextStartMonth.add(Calendar.MONTH, -paymentLag(card) + 1);
+        nextStartMonth.set(Calendar.DAY_OF_MONTH, effectiveStart(nextStartMonth, card));
+        Calendar end = (Calendar) nextStartMonth.clone(); end.add(Calendar.MILLISECOND, -1);
         return end;
+    }
+
+    /** Human-readable rule for the card editor, e.g. "전월 14일 ~ 당월 13일" or "매월 1일 ~ 말일". */
+    public static String periodRule(int startDay) {
+        int s = Math.max(1, Math.min(31, startDay));
+        return s == 1 ? "매월 1일 ~ 말일" : "전월 " + s + "일 ~ 당월 " + (s - 1) + "일";
     }
 
     public static String periodLabel(CardAccount card, long now) {
