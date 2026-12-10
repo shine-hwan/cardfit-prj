@@ -327,6 +327,8 @@ public final class BankNoticeParser {
         // Merchant is the first non-empty line, up to running-total / limit / ad markers.
         int nl = s.indexOf('\n'); if (nl >= 0) s = s.substring(0, nl);
         s = s.split("(?:총\\s*누적|누적|잔여|잔액|한도|사용\\s*가능|총\\s*이용|▶|※|☞|http|www\\.|\\[)", 2)[0];
+        // Corporate markers "(주)", "㈜", "(유)" would lose their "(" in the trim below ("주)제이에이치대"); drop them.
+        s = s.replaceAll("[(（]\\s*(?:주|유|사|재)\\s*[)）]|[㈜㈲]", " ");
         // Masked customer names such as "홍*동" or "홍*동님" are never the merchant.
         s = s.replaceAll("(?<![가-힣])[가-힣]{1,2}[*＊][가-힣]{0,2}(?:님|씨)?(?![가-힣])", " ");
         s = s.replaceAll(NOISE, " ")

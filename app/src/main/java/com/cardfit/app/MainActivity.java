@@ -601,6 +601,8 @@ public final class MainActivity extends Activity {
             ArrayList<SmsImportCandidate> candidates = new ArrayList<>();
             boolean needsFx = false;
             int otherMessages = 0;
+            // The same approval can be stored twice (e.g. RCS and its SMS/MMS fallback); list it once.
+            java.util.HashSet<String> seenFingerprints = new java.util.HashSet<>();
             for (RawMessage m : messages) {
                 // Only messages naming a registered card's issuer and last 4 digits are imported.
                 report.count(m.key, false);
@@ -609,6 +611,7 @@ public final class MainActivity extends Activity {
                 report.count(m.key, true);
                 LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, true);
                 boolean parsed = transaction != null;
+                if (parsed && transaction.fingerprint != null && !seenFingerprints.add(transaction.fingerprint)) continue;
                 if (!parsed && !BankNoticeParser.isMonthlyCardApprovalCandidate(m.address, m.body)) { otherMessages++; continue; }
                 if (transaction == null) {
                     transaction = new LedgerTransaction(); transaction.kind = LedgerTransaction.EXPENSE;
