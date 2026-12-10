@@ -605,7 +605,7 @@ public final class MainActivity extends Activity {
                 // Only messages naming a registered card's issuer and last 4 digits are imported.
                 report.count(m.key, false);
                 CardAccount matched = CardMatcher.matchRegistered(registeredCards, m.address, m.body);
-                if (matched == null) { otherMessages++; continue; }
+                if (matched == null) { otherMessages++; report.sample(m); continue; }
                 report.count(m.key, true);
                 LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, true);
                 boolean parsed = transaction != null;
@@ -691,6 +691,20 @@ public final class MainActivity extends Activity {
         String mmsStatus = "", rcsUri = "content://im/chat", rcsStatus = "시도 안 함", rcsColumns = "";
         long rcsTotalRows = -1, rcsDateMin = 0, rcsDateMax = 0;
         List<CardAccount> cards = new ArrayList<>();
+        final List<String> samples = new ArrayList<>();
+
+        /** Keeps a few unmatched messages that look like card notices, with what the matcher saw in them. */
+        void sample(RawMessage m) {
+            if (samples.size() >= 8) return;
+            String lower = m.body.toLowerCase(Locale.KOREA);
+            boolean cardLike = lower.contains("카드") || lower.contains("승인") || lower.contains("원") || lower.contains("usd")
+                    || !BankNoticeParser.issuer(m.body).isEmpty();
+            if (!cardLike) return;
+            String preview = m.body.replaceAll("\\s+", " ").replace("[Web발신]", "").trim();
+            if (preview.length() > 70) preview = preview.substring(0, 70) + "…";
+            String source = m.key.substring(0, m.key.indexOf(':')).toUpperCase(Locale.ROOT);
+            samples.add("[" + source + "] " + preview + "\n   → " + BankNoticeParser.explain(m.body));
+        }
 
         void count(String key, boolean matched) {
             if (key.startsWith("sms:")) { if (matched) smsMatched++; else sms++; }
@@ -720,6 +734,11 @@ public final class MainActivity extends Activity {
                 CardAccount c = cards.get(i);
                 if (i > 0) b.append(", ");
                 b.append(c.name).append("(").append(c.issuer.isEmpty() ? "카드사 없음" : c.issuer).append(" ").append(c.lastFour.isEmpty() ? "끝자리 없음" : c.lastFour).append(")");
+            }
+            if (!samples.isEmpty()) {
+                b.append("\n\n[카드와 일치하지 않은 카드 관련 메시지 예시]\n");
+                for (String sample : samples) b.append(sample).append("\n");
+                b.append("카드사와 4자리 후보가 위 등록 카드와 같아야 불러와져요. 글자가 깨져 보이면 문자 인코딩 문제예요.");
             }
             return b.toString();
         }
@@ -772,26 +791,52 @@ public final class MainActivity extends Activity {
     private String mmsText(String id) {
         StringBuilder text = new StringBuilder();
         try (Cursor part = getContentResolver().query(android.net.Uri.parse("content://mms/part"),
-                new String[]{"_id", "ct", "_data", "text"}, "mid = ?", new String[]{id}, null)) {
+                new String[]{"_id", "ct", "_data", "text", "chset"}, "mid = ?", new String[]{id}, null)) {
             if (part != null) while (part.moveToNext()) {
-                if (!"text/plain".equals(part.getString(1))) continue;
-                String value;
-                if (part.getString(2) != null) {
-                    value = readMmsPart(part.getString(0));
-                } else value = part.getString(3);
+                String type = part.getString(1);
+                if (type == null || !type.toLowerCase(Locale.ROOT).startsWith("text/plain")) continue;
+                String value = part.getString(3);
+                // Text kept in a file must be decoded with the part's own charset: Korean MMS is often EUC-KR.
+                if ((value == null || value.trim().isEmpty()) && part.getString(2) != null) {
+                    value = readMmsPart(part.getString(0), part.isNull(4) ? 0 : part.getInt(4));
+                }
                 if (value != null && !value.trim().isEmpty()) { if (text.length() > 0) text.append('\n'); text.append(value.trim()); }
             }
         } catch (Exception ignored) { }
         return text.toString();
     }
 
-    private String readMmsPart(String partId) {
+    private String readMmsPart(String partId, int charsetMib) {
         try (java.io.InputStream in = getContentResolver().openInputStream(android.net.Uri.parse("content://mms/part/" + partId))) {
             if (in == null) return "";
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(); byte[] buffer = new byte[4096]; int n;
             while ((n = in.read(buffer)) != -1) bytes.write(buffer, 0, n);
-            return bytes.toString("UTF-8");
+            return decodeMmsText(bytes.toByteArray(), charsetMib);
         } catch (Exception e) { return ""; }
+    }
+
+    /** Decodes MMS text by its MIBenum charset; when unknown, tries UTF-8 and falls back to EUC-KR (MS949). */
+    static String decodeMmsText(byte[] data, int mib) {
+        String declared;
+        switch (mib) {
+            case 106: declared = "UTF-8"; break;
+            case 36: case 38: case 2025: case 2026: declared = "MS949"; break; // KS_C_5601 / EUC-KR / CP949
+            case 1000: declared = "UTF-16"; break;
+            case 1013: declared = "UTF-16BE"; break;
+            case 1014: declared = "UTF-16LE"; break;
+            case 1015: declared = "UTF-16"; break;
+            case 3: declared = "US-ASCII"; break;
+            case 4: declared = "ISO-8859-1"; break;
+            default: declared = null;
+        }
+        try {
+            if (declared != null) return new String(data, declared);
+            java.nio.charset.CharsetDecoder utf8 = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+            return utf8.decode(java.nio.ByteBuffer.wrap(data)).toString();
+        } catch (Exception notUtf8) {
+            try { return new String(data, "MS949"); } catch (Exception e) { return new String(data, java.nio.charset.StandardCharsets.UTF_8); }
+        }
     }
 
     private String mmsSender(String id) {

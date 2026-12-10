@@ -146,37 +146,68 @@ public final class BankNoticeParser {
 
     public static String issuer(String text) {
         String s = text == null ? "" : text.toLowerCase(Locale.KOREA);
-        String[][] banks = {
-                {"kb국민", "KB국민"}, {"국민카드", "KB국민"}, {"[kb]", "KB국민"}, {"kb카드", "KB국민"}, {"국민", "KB국민"},
-                {"신한", "신한"}, {"현대카드", "현대"}, {"현대", "현대"}, {"삼성", "삼성"}, {"롯데", "롯데"},
-                {"우리카드", "우리"}, {"우리(", "우리"}, {"우리", "우리"}, {"하나카드", "하나"}, {"하나(", "하나"}, {"하나", "하나"},
-                {"nh농협", "농협"}, {"농협", "농협"}, {"nh카드", "농협"}, {"nh", "농협"},
-                {"bc카드", "BC"}, {"비씨", "BC"}, {"bc(", "BC"}, {"[bc]", "BC"},
-                {"카카오뱅크", "카카오뱅크"}, {"카뱅", "카카오뱅크"}, {"케이뱅크", "케이뱅크"}, {"토스뱅크", "토스뱅크"}, {"토스", "토스뱅크"},
-                {"씨티", "씨티"}, {"citi", "씨티"}, {"ibk", "IBK기업"}, {"기업", "IBK기업"}, {"sc제일", "SC제일"},
-                {"수협", "수협"}, {"광주", "광주"}, {"전북", "전북"}, {"jb", "전북"}, {"bnk", "BNK"}, {"부산", "BNK"}, {"경남", "BNK"},
-                {"dgb", "iM"}, {"대구", "iM"}, {"im뱅크", "iM"}, {"제주", "제주"}, {"신협", "신협"}, {"새마을", "새마을"},
-                {"mg체크", "새마을"}, {"우체국", "우체국"}};
-        // The card brand is printed at the start; take the earliest hit so a merchant such as
-        // "현대백화점" later in the text does not override "삼성1234승인".
-        int bestIndex = Integer.MAX_VALUE, bestLength = 0; String best = "";
-        for (String[] bank : banks) {
-            int index = s.indexOf(bank[0]);
-            if (index < 0) continue;
-            if (bank[0].equals("nh") && !s.matches("(?s).*(?<![a-z])nh(?![a-z]).*")) continue;
-            if (index < bestIndex || (index == bestIndex && bank[0].length() > bestLength)) {
-                bestIndex = index; bestLength = bank[0].length(); best = bank[1];
-            }
-        }
-        return best;
+        int[] hit = issuerHit(s, BANKS);
+        return hit[0] < 0 ? "" : BANKS[hit[1]][1];
     }
 
-    /** True when the given issuer is the one named at the start of the message (not a merchant later on). */
+    private static final String[][] BANKS = {
+            {"kb국민", "KB국민"}, {"국민카드", "KB국민"}, {"[kb]", "KB국민"}, {"kb카드", "KB국민"}, {"국민", "KB국민"},
+            {"신한", "신한"}, {"현대카드", "현대"}, {"현대", "현대"}, {"삼성", "삼성"}, {"롯데", "롯데"},
+            {"우리카드", "우리"}, {"우리(", "우리"}, {"우리", "우리"}, {"하나카드", "하나"}, {"하나(", "하나"}, {"하나", "하나"},
+            {"nh농협", "농협"}, {"농협", "농협"}, {"nh카드", "농협"}, {"nh", "농협"},
+            {"bc카드", "BC"}, {"비씨", "BC"}, {"bc(", "BC"}, {"[bc]", "BC"},
+            {"카카오뱅크", "카카오뱅크"}, {"카뱅", "카카오뱅크"}, {"케이뱅크", "케이뱅크"}, {"토스뱅크", "토스뱅크"}, {"토스", "토스뱅크"},
+            {"씨티", "씨티"}, {"citi", "씨티"}, {"ibk", "IBK기업"}, {"기업", "IBK기업"}, {"sc제일", "SC제일"},
+            {"수협", "수협"}, {"광주", "광주"}, {"전북", "전북"}, {"jb", "전북"}, {"bnk", "BNK"}, {"부산", "BNK"}, {"경남", "BNK"},
+            {"dgb", "iM"}, {"대구", "iM"}, {"im뱅크", "iM"}, {"제주", "제주"}, {"신협", "신협"}, {"새마을", "새마을"},
+            {"mg체크", "새마을"}, {"우체국", "우체국"}};
+
+    /** {index of the earliest issuer keyword in s (-1 if none), row in banks}. The card brand is printed first,
+     *  so the earliest hit wins and a merchant such as "현대백화점" later in the text does not override it. */
+    private static int[] issuerHit(String s, String[][] banks) {
+        int bestIndex = Integer.MAX_VALUE, bestLength = 0, bestRow = -1;
+        for (int row = 0; row < banks.length; row++) {
+            String key = banks[row][0];
+            int index = s.indexOf(key);
+            if (index < 0) continue;
+            if (key.equals("nh") && !s.matches("(?s).*(?<![a-z])nh(?![a-z]).*")) continue;
+            if (index < bestIndex || (index == bestIndex && key.length() > bestLength)) {
+                bestIndex = index; bestLength = key.length(); bestRow = row;
+            }
+        }
+        return new int[]{bestRow < 0 ? -1 : bestIndex, bestRow};
+    }
+
+    /**
+     * True when the given issuer is the card company the message is about: its name comes within the first
+     * 60 characters, or anywhere before the first amount (long LMS notices often start with a long header).
+     * A merchant name after the amount, such as "현대백화점", does not count.
+     */
     public static boolean issuerNearStart(String text, String issuerName) {
         if (issuerName == null || issuerName.isEmpty()) return false;
         String s = normalize(text).toLowerCase(Locale.KOREA);
-        String head = s.length() > 60 ? s.substring(0, 60) : s;
-        return issuerName.equalsIgnoreCase(issuer(head));
+        int[] hit = issuerHit(s, BANKS);
+        if (hit[0] < 0 || !issuerName.equalsIgnoreCase(BANKS[hit[1]][1])) return false;
+        if (hit[0] < 60) return true;
+        Matcher won = WON.matcher(s), usd = USD.matcher(s);
+        int firstAmount = Integer.MAX_VALUE;
+        if (won.find()) firstAmount = won.start();
+        if (usd.find()) firstAmount = Math.min(firstAmount, usd.start());
+        return hit[0] < firstAmount;
+    }
+
+    /** Short explanation of what the matcher sees in a message, for the import diagnostics screen. */
+    public static String explain(String text) {
+        String s = normalize(text).toLowerCase(Locale.KOREA);
+        int[] hit = issuerHit(s, BANKS);
+        String issuerPart = hit[0] < 0 ? "카드사 이름 없음" : "카드사 " + BANKS[hit[1]][1] + " (" + (hit[0] + 1) + "번째 글자)";
+        java.util.LinkedHashSet<String> groups = new java.util.LinkedHashSet<>();
+        Matcher g = Pattern.compile("(?<![0-9*＊xX])([0-9*＊xX]{4})(?![0-9*＊xX])").matcher(normalize(text));
+        while (g.find() && groups.size() < 6) {
+            String v = g.group(1); int digits = v.replaceAll("\\D", "").length();
+            if (digits >= 2 && !v.matches("[xX]+")) groups.add(v);
+        }
+        return issuerPart + " · 4자리 후보 " + (groups.isEmpty() ? "없음" : String.join(", ", groups));
     }
 
     // ------------------------------------------------------------------ helpers (private)
