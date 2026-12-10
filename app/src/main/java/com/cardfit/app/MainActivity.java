@@ -176,7 +176,9 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams expenseParams = new LinearLayout.LayoutParams(0, dp(44), 1); expenseParams.leftMargin = dp(6); actions.addView(expense, expenseParams);
         content.addView(actions, margin(0, 0, 0, 13));
         Button importSms = button("▣  월별 문자 내역 불러오기", "#EEEAFE", "#6758E0"); importSms.setOnClickListener(v -> openMonthlySmsImport());
-        content.addView(importSms, margin(0, 0, 0, 12));
+        content.addView(importSms, margin(0, 0, 0, 8));
+        Button pasteSms = button("📋  문자 붙여넣어 등록", "#E8F6F0", "#2C8D67"); pasteSms.setOnClickListener(v -> openPasteMessage());
+        content.addView(pasteSms, margin(0, 0, 0, 12));
         List<LedgerTransaction> tx = sortedTransactions();
         if (tx.isEmpty()) emptyCard("내역이 비어 있어요", "수입 또는 지출을 직접 등록할 수 있어요.", "지출 등록", () -> openTransactionEditor(null, LedgerTransaction.EXPENSE));
         for (LedgerTransaction item : tx) content.addView(transactionView(item), margin(0, 0, 0, 8));
@@ -513,12 +515,24 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
-    private void handleSharedText(String raw) {
-        LedgerTransaction parsed = BankNoticeParser.parse("shared-text", "", raw, System.currentTimeMillis());
-        if (parsed == null) { toast("승인 금액이 포함된 카드 문자를 찾지 못했어요. 직접 입력해 주세요."); tab = TAB_HISTORY; render(); return; }
-        parsed.source = "문자 공유";
-        CardAccount matched = CardMatcher.match(store.cards(), "", raw, true);
+    private void handleSharedText(String raw) { handleMessageText(raw, "문자 공유"); }
+
+    /** Parses a card message the user shared or pasted. Strict parse first, then the lenient history parser. */
+    private LedgerTransaction parseMessageText(String raw) {
+        String text = RichMessageText.toPlainText(raw == null ? "" : raw.trim());
+        LedgerTransaction parsed = BankNoticeParser.parse("shared-text", "", text, System.currentTimeMillis());
+        if (parsed == null) parsed = BankNoticeParser.parseHistory("", text, System.currentTimeMillis(), true);
+        if (parsed == null) return null;
+        CardAccount matched = CardMatcher.matchRegistered(store.cards(), "", text); // 카드사 + 끝 4자리
+        if (matched == null) matched = CardMatcher.match(store.cards(), "", text, true);
         if (matched != null) parsed.cardId = matched.id;
+        return parsed;
+    }
+
+    private void handleMessageText(String raw, String source) {
+        LedgerTransaction parsed = parseMessageText(raw);
+        if (parsed == null) { toast("승인 금액이 포함된 카드 문자를 찾지 못했어요. 직접 입력해 주세요."); tab = TAB_HISTORY; render(); return; }
+        parsed.source = source;
         if (CardNoticeListenerService.isDuplicate(parsed, store.transactions())) {
             toast("이미 등록된 승인 문자예요."); tab = TAB_HISTORY; render(); return;
         }
@@ -534,6 +548,63 @@ public final class MainActivity extends Activity {
             return;
         }
         openSharedEditor(parsed);
+    }
+
+    /** For message apps whose share does not reach CardFit: paste the copied message text and register it. */
+    private void openPasteMessage() {
+        LinearLayout form = form();
+        form.addView(text("문자 앱에서 승인 문자를 길게 눌러 '복사'한 뒤 아래에 붙여넣으세요. 한 번에 문자 1건씩 등록돼요.", 11, "#707589", false), margin(0, 0, 0, 8));
+        EditText input = new EditText(this);
+        input.setHint("예) 삼성0326승인 김*환\n80,000원 일시불\n12/10 18:16 (주)제이에이치대");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setMinLines(5); input.setMaxLines(10); input.setGravity(Gravity.TOP | Gravity.START); input.setTextSize(13);
+        input.setBackground(round("#F6F7FB", 12)); input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        form.addView(input, margin(0, 0, 0, 8));
+        Button paste = button("클립보드 내용 붙여넣기", "#EEEAFE", "#6758E0");
+        form.addView(paste, margin(0, 0, 0, 8));
+        TextView preview = text("붙여넣으면 인식 결과가 여기에 표시돼요.", 12, "#898DA0", false);
+        preview.setBackground(round("#F1F2F7", 10)); preview.setPadding(dp(12), dp(10), dp(12), dp(10));
+        form.addView(preview);
+
+        Runnable refresh = () -> {
+            String raw = input.getText().toString();
+            if (raw.trim().isEmpty()) { preview.setText("붙여넣으면 인식 결과가 여기에 표시돼요."); preview.setTextColor(color("#898DA0")); return; }
+            LedgerTransaction t = parseMessageText(raw);
+            if (t == null) { preview.setText("승인 금액을 찾지 못했어요. 문자 전체를 붙여넣었는지 확인해 주세요."); preview.setTextColor(color("#D0545F")); return; }
+            CardAccount card = store.card(t.cardId);
+            String amount = t.amount == 0 && t.foreignAmount != 0 ? String.format(Locale.KOREA, "USD %,.2f (원화는 환율 조회 후 확인)", Math.abs(t.foreignAmount))
+                    : (t.amount < 0 ? "취소 " : "") + CardMath.won(Math.abs(t.amount));
+            String dup = CardNoticeListenerService.isDuplicate(t, store.transactions()) ? "\n⚠ 이미 등록된 승인으로 보여요." : "";
+            preview.setText("✔ 인식됨\n카드: " + (card == null ? "찾지 못함 (다음 화면에서 선택)" : card.name) + "\n금액: " + amount
+                    + "\n가맹점: " + t.merchant + "\n일시: " + CardMath.dateTime(t.dateMillis)
+                    + (t.amount < 0 ? "" : "\n할부: " + (t.installmentMonths > 1 ? t.installmentMonths + "개월" : "일시불")) + dup);
+            preview.setTextColor(color("#245F4B"));
+        };
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(android.text.Editable s) { refresh.run(); }
+        });
+        paste.setOnClickListener(v -> {
+            android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            CharSequence clip = null;
+            if (clipboard != null && clipboard.hasPrimaryClip() && clipboard.getPrimaryClip() != null && clipboard.getPrimaryClip().getItemCount() > 0)
+                clip = clipboard.getPrimaryClip().getItemAt(0).coerceToText(this);
+            if (clip == null || clip.toString().trim().isEmpty()) { toast("복사된 문자가 없어요. 문자 앱에서 먼저 복사해 주세요."); return; }
+            input.setText(clip.toString()); input.setSelection(input.getText().length());
+        });
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this); scroll.addView(form);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("문자 붙여넣어 등록").setView(scroll)
+                .setNegativeButton("취소", null).setPositiveButton("확인하고 등록", null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
+            String raw = input.getText().toString();
+            if (raw.trim().isEmpty()) { toast("문자 내용을 붙여넣어 주세요."); return; }
+            if (parseMessageText(raw) == null) { toast("승인 금액을 찾지 못했어요. 직접 입력하려면 '지출 등록'을 이용해 주세요."); return; }
+            dialog.dismiss();
+            handleMessageText(raw, "문자 붙여넣기");
+        }));
+        dialog.show();
     }
 
     private void openSharedEditor(LedgerTransaction parsed) {
