@@ -144,7 +144,7 @@ public final class MainActivity extends Activity {
 
         sectionTitle("내 카드", "＋ 추가", () -> openCardEditor(null));
         if (cards.isEmpty()) emptyCard("등록된 카드가 없어요", "카드를 추가하고 사용한도를 설정해 주세요.", "카드 등록", () -> openCardEditor(null));
-        else for (CardAccount card : cards) content.addView(cardView(card, tx), margin(0, 0, 0, 10));
+        else for (CardAccount card : cards) content.addView(cardView(card, tx, () -> openCardPeriodTransactions(card)), margin(0, 0, 0, 10));
 
         int globalPct = CardMath.usagePercent(total, limit);
         if (limit > 0 && globalPct >= 80) {
@@ -224,7 +224,9 @@ public final class MainActivity extends Activity {
         if (!store.loadError().isEmpty()) { TextView error = text(store.loadError(), 11, "#B64B4B", false); content.addView(error, margin(0, 8, 0, 0)); }
     }
 
-    private View cardView(CardAccount c, List<LedgerTransaction> tx) {
+    private View cardView(CardAccount c, List<LedgerTransaction> tx) { return cardView(c, tx, () -> openCardEditor(c)); }
+
+    private View cardView(CardAccount c, List<LedgerTransaction> tx, Runnable onClick) {
         long now = System.currentTimeMillis(), amount = CardMath.currentAmount(c, tx, now);
         int pct = CardMath.usagePercent(amount, c.monthlyLimit);
         LinearLayout box = panel(Color.WHITE, 17); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(15), dp(14), dp(15), dp(13));
@@ -247,7 +249,51 @@ public final class MainActivity extends Activity {
         box.addView(text("이번 사용 기간 " + CardMath.periodLabel(c, now) + "  ·  " + CardMath.paymentDateLabel(c, now) + " 결제", 10, "#777B8D", false));
         long installment = activeInstallmentTotal(c, tx, now);
         box.addView(text("알림 " + thresholdsLabel(c) + "  ·  할부 월 납입액 " + CardMath.won(installment) + " 포함", 10, "#777B8D", false), margin(0, 4, 0, 0));
-        box.setOnClickListener(v -> openCardEditor(c)); return box;
+        box.setOnClickListener(v -> onClick.run()); return box;
+    }
+
+    /** Home card tap: approvals in the card's current usage period, plus earlier installments billed this time. */
+    private void openCardPeriodTransactions(CardAccount card) {
+        long now = System.currentTimeMillis();
+        Calendar paymentMonth = CardMath.paymentMonthForNow(card, now);
+        long start = CardMath.periodStartForPaymentMonth(paymentMonth, card).getTimeInMillis();
+        long end = CardMath.periodEndForPaymentMonth(paymentMonth, card).getTimeInMillis();
+        ArrayList<LedgerTransaction> inPeriod = new ArrayList<>(), carried = new ArrayList<>();
+        long approved = 0, cancelled = 0, carriedSum = 0;
+        for (LedgerTransaction t : sortedTransactions()) {
+            if (!card.id.equals(t.cardId) || !LedgerTransaction.EXPENSE.equals(t.kind)) continue;
+            if (t.dateMillis >= start && t.dateMillis <= end) {
+                inPeriod.add(t);
+                if (t.amount < 0) cancelled += -t.amount; else approved += t.amount;
+            } else if (t.dateMillis < start && t.amount > 0 && t.installmentMonths > 1) {
+                int offset = CardMath.monthDistance(CardMath.paymentMonthForTransaction(t.dateMillis, card), paymentMonth);
+                if (offset >= 0 && offset < t.installmentMonths) { carried.add(t); carriedSum += CardMath.installmentPart(t.amount, t.installmentMonths, offset); }
+            }
+        }
+        long due = CardMath.currentAmount(card, store.transactions(), now);
+
+        LinearLayout list = new LinearLayout(this); list.setOrientation(LinearLayout.VERTICAL); list.setPadding(dp(16), dp(4), dp(16), dp(12));
+        list.addView(text("사용 기간 " + CardMath.periodLabel(card, now) + " · " + CardMath.paymentDateLabel(card, now) + " 결제", 11, "#707589", false));
+        list.addView(text("결제 예정 " + CardMath.won(due) + (card.monthlyLimit > 0 ? " / 한도 " + CardMath.won(card.monthlyLimit) + " (" + CardMath.usagePercent(due, card.monthlyLimit) + "%)" : ""), 14, "#171A2B", true), margin(0, 6, 0, 2));
+        list.addView(text("승인 " + inPeriod.size() + "건 " + CardMath.won(approved) + (cancelled > 0 ? " · 취소 " + CardMath.won(cancelled) : "")
+                + (carriedSum > 0 ? " · 이전 할부 납입 " + CardMath.won(carriedSum) : "") + " · 할부는 이번 회차만 합산", 10, "#898DA0", false), margin(0, 0, 0, 10));
+        AlertDialog[] dialog = new AlertDialog[1];
+        if (inPeriod.isEmpty()) list.addView(text("이번 사용 기간에 승인 내역이 없어요.", 12, "#898DA0", false), margin(0, 6, 0, 6));
+        for (LedgerTransaction t : inPeriod) {
+            View row = transactionView(t); row.setOnClickListener(v -> { if (dialog[0] != null) dialog[0].dismiss(); openTransactionEditor(t); });
+            list.addView(row, margin(0, 0, 0, 7));
+        }
+        if (!carried.isEmpty()) {
+            list.addView(text("이전 사용 기간 할부 (이번 결제 회차)", 12, "#171A2B", true), margin(0, 10, 0, 6));
+            for (LedgerTransaction t : carried) {
+                View row = transactionView(t); row.setOnClickListener(v -> { if (dialog[0] != null) dialog[0].dismiss(); openTransactionEditor(t); });
+                list.addView(row, margin(0, 0, 0, 7));
+            }
+        }
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this); scroll.addView(list);
+        dialog[0] = new AlertDialog.Builder(this).setTitle(card.name + (card.lastFour.isEmpty() ? "" : " · 끝 " + card.lastFour) + " 이번 달 승인")
+                .setView(scroll).setPositiveButton("닫기", null).setNeutralButton("카드 설정", (d, w) -> openCardEditor(card)).create();
+        dialog[0].show();
     }
 
     private long activeInstallmentTotal(CardAccount c, List<LedgerTransaction> tx, long now) {
