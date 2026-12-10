@@ -592,6 +592,7 @@ public final class MainActivity extends Activity {
             try {
                 readSmsInbox(from, to, messages);
                 readMmsInbox(from, to, messages); // 카드사 장문(LMS) 승인 문자는 MMS 테이블에 저장되는 경우가 많습니다.
+                readRcsInbox(from, to, messages); // RCS 카드 메시지: 기기가 허용할 때만 읽힙니다.
             } catch (SecurityException e) { error = "permission"; }
             catch (Exception e) { error = e.getMessage() == null ? "문자 내역을 읽지 못했어요." : e.getMessage(); }
             Collections.sort(messages, (x, y) -> Long.compare(y.date, x.date));
@@ -648,7 +649,7 @@ public final class MainActivity extends Activity {
         try (Cursor cursor = getContentResolver().query(android.provider.Telephony.Sms.Inbox.CONTENT_URI, columns,
                 "date >= ? AND date < ?", new String[]{String.valueOf(from), String.valueOf(to)}, "date DESC")) {
             if (cursor != null) while (cursor.moveToNext()) {
-                out.add(new RawMessage("sms:" + cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getLong(3)));
+                out.add(new RawMessage("sms:" + cursor.getString(0), cursor.getString(1), RichMessageText.toPlainText(cursor.getString(2)), cursor.getLong(3)));
             }
         }
     }
@@ -665,11 +666,43 @@ public final class MainActivity extends Activity {
         try (Cursor c = cursor) {
             while (c.moveToNext()) {
                 String id = c.getString(0); long date = c.getLong(1) * 1000L;
-                String body = mmsText(id);
+                String body = RichMessageText.toPlainText(mmsText(id));
                 if (body.isEmpty()) continue;
                 out.add(new RawMessage("mms:" + id, mmsSender(id), body, date));
             }
         }
+    }
+
+    /**
+     * Best effort for RCS "카드 메시지". Android has no public RCS store; some Samsung Messages versions
+     * expose received RCS chats at content://im/chat. Column names vary, so they are looked up by name,
+     * and any refusal or missing provider is ignored (the SMS/MMS results are still shown).
+     */
+    private void readRcsInbox(long from, long to, List<RawMessage> out) {
+        Cursor cursor;
+        try { cursor = getContentResolver().query(android.net.Uri.parse("content://im/chat"), null, null, null, null); }
+        catch (Throwable e) { return; }
+        if (cursor == null) return;
+        try (Cursor c = cursor) {
+            int body = column(c, "body", "text", "content", "message"), address = column(c, "address", "sender", "from_address", "recipients");
+            int date = column(c, "date", "timestamp", "date_sent");
+            int id = column(c, "_id");
+            if (body < 0 || date < 0) return;
+            int rows = 0;
+            while (c.moveToNext() && rows++ < 20000) {
+                long when = c.getLong(date); if (when > 0 && when < 100_000_000_000L) when *= 1000L; // seconds → ms
+                if (when < from || when >= to) continue;
+                String text = RichMessageText.toPlainText(c.getString(body));
+                if (text == null || text.trim().isEmpty()) continue;
+                String key = "rcs:" + (id >= 0 ? c.getString(id) : String.valueOf(when));
+                out.add(new RawMessage(key, address >= 0 ? c.getString(address) : "", text, when));
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static int column(Cursor c, String... names) {
+        for (String name : names) { int i = c.getColumnIndex(name); if (i >= 0) return i; }
+        return -1;
     }
 
     private String mmsText(String id) {

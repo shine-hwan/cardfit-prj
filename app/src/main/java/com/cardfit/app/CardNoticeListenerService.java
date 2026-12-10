@@ -35,20 +35,27 @@ public final class CardNoticeListenerService extends NotificationListenerService
         if (sbn == null || sbn.getNotification() == null || !isLikelyMessagingPackage(sbn.getPackageName())) return;
         Notification n = sbn.getNotification();
         if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return; // The child notification carries the real text.
-        for (IncomingMessage message : extractMessages(n, sbn.getPostTime())) handle(message);
+        boolean handled = false;
+        for (IncomingMessage message : extractMessages(n, sbn.getPostTime())) handled |= handle(message);
+        if (handled) return;
+        // RCS "카드 메시지" (rich cards): the per-message text is often only "카드 메시지" or a title, while
+        // the description sits in other notification fields or only in the drawn layout. Read all of it.
+        IncomingMessage all = allVisibleText(n, sbn.getPostTime());
+        if (all != null) handle(all);
     }
 
-    private void handle(IncomingMessage message) {
-        if (message.text.isEmpty()) return;
+    /** @return true when the message was recognized as an approval for a registered card. */
+    private boolean handle(IncomingMessage message) {
+        if (message.text.isEmpty()) return false;
         // Only messages for a registered card (issuer + last 4 digits) are registered.
         List<CardAccount> cards = new LedgerStore(this).cards();
-        if (cards.isEmpty()) return;
+        if (cards.isEmpty()) return false;
         CardAccount card = CardMatcher.matchRegistered(cards, message.sender, message.text);
-        if (card == null) return;
-        if (!BankNoticeParser.isCardApprovalOrCancellation(message.sender, message.text)) return;
+        if (card == null) return false;
+        if (!BankNoticeParser.isCardApprovalOrCancellation(message.sender, message.text)) return false;
         LedgerTransaction transaction = BankNoticeParser.parseHistory(message.sender, message.text, message.time, true);
         // Unsupported formats are not stored: the user can share the message to CardFit instead (see README).
-        if (transaction == null) return;
+        if (transaction == null) return false;
         transaction.source = "문자 자동";
         transaction.cardId = card.id;
 
@@ -69,9 +76,10 @@ public final class CardNoticeListenerService extends NotificationListenerService
                 if (!converted) pending.memo = String.format(Locale.KOREA, "환율 확인 필요 · USD %.2f (원화 금액을 입력해 주세요)", Math.abs(pending.foreignAmount));
                 saveTransaction(card.id, pending);
             }, "cardfit-usd-rate").start();
-            return;
+            return true;
         }
         saveTransaction(card.id, transaction);
+        return true;
     }
 
     /**
@@ -90,7 +98,7 @@ public final class CardNoticeListenerService extends NotificationListenerService
             for (Parcelable p : messages) {
                 if (!(p instanceof Bundle)) continue;
                 Bundle m = (Bundle) p;
-                String body = text(m.getCharSequence("text"));
+                String body = RichMessageText.toPlainText(text(m.getCharSequence("text")));
                 long time = m.getLong("time", postTime);
                 if (time <= 0) time = postTime;
                 if (postTime - time > RECENT_WINDOW_MS) continue;
@@ -110,8 +118,60 @@ public final class CardNoticeListenerService extends NotificationListenerService
         if (lines != null) for (CharSequence line : lines) {
             if (line != null && body.indexOf(line.toString()) < 0) body.append('\n').append(line);
         }
-        out.add(new IncomingMessage(title, body.toString().trim(), postTime));
+        out.add(new IncomingMessage(title, RichMessageText.toPlainText(body.toString().trim()), postTime));
         return out;
+    }
+
+    /** Every text field of the notification plus the text drawn in its layout, as one message. */
+    private IncomingMessage allVisibleText(Notification n, long postTime) {
+        Bundle extras = n.extras;
+        if (extras == null) return null;
+        String title = text(extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE));
+        if (title.isEmpty()) title = text(extras.getCharSequence(Notification.EXTRA_TITLE));
+        ArrayList<String> pieces = new ArrayList<>();
+        String[] keys = {Notification.EXTRA_TITLE_BIG, Notification.EXTRA_TEXT, Notification.EXTRA_BIG_TEXT,
+                Notification.EXTRA_SUB_TEXT, Notification.EXTRA_SUMMARY_TEXT, Notification.EXTRA_INFO_TEXT};
+        for (String key : keys) pieces.add(RichMessageText.toPlainText(text(extras.getCharSequence(key))));
+        CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+        if (lines != null) for (CharSequence line : lines) pieces.add(text(line));
+        Parcelable[] messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        if (messages != null) for (Parcelable p : messages) {
+            if (!(p instanceof Bundle)) continue;
+            Bundle m = (Bundle) p;
+            long time = m.getLong("time", postTime);
+            if (time > 0 && postTime - time > RECENT_WINDOW_MS) continue;
+            pieces.add(RichMessageText.toPlainText(text(m.getCharSequence("text"))));
+        }
+        pieces.addAll(layoutTexts(n));
+        String body = RichMessageText.join(pieces);
+        if (body.isEmpty()) return null;
+        return new IncomingMessage(title, body, postTime);
+    }
+
+    /** Inflates the notification's own layouts (custom card designs) and collects their TextView text. */
+    @SuppressWarnings("deprecation")
+    private List<String> layoutTexts(Notification n) {
+        ArrayList<String> out = new ArrayList<>();
+        android.widget.RemoteViews[] views = {n.bigContentView, n.contentView, n.headsUpContentView};
+        for (android.widget.RemoteViews rv : views) {
+            if (rv == null) continue;
+            try {
+                android.view.View root = rv.apply(this, new android.widget.FrameLayout(this));
+                collectText(root, out);
+            } catch (Throwable ignored) { /* Some custom layouts cannot be inflated outside their app. */ }
+        }
+        return out;
+    }
+
+    private static void collectText(android.view.View view, List<String> out) {
+        if (view instanceof android.widget.TextView) {
+            CharSequence t = ((android.widget.TextView) view).getText();
+            if (t != null && t.length() > 0) out.add(t.toString());
+        }
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) collectText(group.getChildAt(i), out);
+        }
     }
 
     private static String text(CharSequence value) { return value == null ? "" : value.toString().trim(); }
