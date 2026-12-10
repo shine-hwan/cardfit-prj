@@ -589,10 +589,11 @@ public final class MainActivity extends Activity {
         List<LedgerTransaction> existing = store.transactions();
         new Thread(() -> {
             ArrayList<RawMessage> messages = new ArrayList<>(); String error = "";
+            ReadReport report = new ReadReport();
             try {
                 readSmsInbox(from, to, messages);
-                readMmsInbox(from, to, messages); // 카드사 장문(LMS) 승인 문자는 MMS 테이블에 저장되는 경우가 많습니다.
-                readRcsInbox(from, to, messages); // RCS 카드 메시지: 기기가 허용할 때만 읽힙니다.
+                report.mmsStatus = readMmsInbox(from, to, messages); // 카드사 장문(LMS) 승인 문자는 MMS 테이블에 저장되는 경우가 많습니다.
+                readRcsInbox(from, to, messages, report); // RCS 대화·카드 메시지: 기기가 허용할 때만 읽힙니다.
             } catch (SecurityException e) { error = "permission"; }
             catch (Exception e) { error = e.getMessage() == null ? "문자 내역을 읽지 못했어요." : e.getMessage(); }
             Collections.sort(messages, (x, y) -> Long.compare(y.date, x.date));
@@ -602,8 +603,10 @@ public final class MainActivity extends Activity {
             int otherMessages = 0;
             for (RawMessage m : messages) {
                 // Only messages naming a registered card's issuer and last 4 digits are imported.
+                report.count(m.key, false);
                 CardAccount matched = CardMatcher.matchRegistered(registeredCards, m.address, m.body);
                 if (matched == null) { otherMessages++; continue; }
+                report.count(m.key, true);
                 LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, true);
                 boolean parsed = transaction != null;
                 if (!parsed && !BankNoticeParser.isMonthlyCardApprovalCandidate(m.address, m.body)) { otherMessages++; continue; }
@@ -626,6 +629,7 @@ public final class MainActivity extends Activity {
                 catch (Exception e) { rateError = e.getMessage() == null ? "환율 조회 실패" : e.getMessage(); }
             }
             final String readError = error, fxError = rateError; final int scanned = messages.size();
+            report.cards = registeredCards;
             runOnUiThread(() -> {
                 progress.dismiss();
                 if ("permission".equals(readError)) { showSmsPermissionHelp(); return; }
@@ -635,11 +639,11 @@ public final class MainActivity extends Activity {
                             ? "선택한 달의 받은 문자가 0건입니다. 월 선택을 확인해 주세요."
                             : "선택한 달의 문자 " + scanned + "건 중 등록된 카드(카드사 + 끝 4자리)의 승인 문자가 없어요. 카드 탭의 카드사·끝 4자리가 문자와 같은지 확인해 주세요.";
                     new AlertDialog.Builder(this).setTitle(year + "년 " + (month + 1) + "월 가져오기 결과")
-                            .setMessage(reason + "\n\nRCS(채팅+) 메시지는 Android가 다른 앱에 공개하지 않아 읽을 수 없어요. 이 경우 문자 앱에서 '공유 → 카드핏'으로 가져와 주세요.")
+                            .setMessage(reason + "\n\n" + report.summary() + "\n\n" + report.details())
                             .setPositiveButton("확인", null).show();
                     return;
                 }
-                showSmsCandidates(year, month, candidates, scanned, fxError);
+                showSmsCandidates(year, month, candidates, scanned, fxError, report);
             });
         }, "cardfit-sms-import").start();
     }
@@ -655,21 +659,69 @@ public final class MainActivity extends Activity {
     }
 
     /** Long card notices (LMS) and "[Web발신]" multipart texts are stored as MMS; their date column is in seconds. */
-    private void readMmsInbox(long from, long to, List<RawMessage> out) {
+    private String readMmsInbox(long from, long to, List<RawMessage> out) {
         String[] columns = {"_id", "date"};
         Cursor cursor;
         try {
             cursor = getContentResolver().query(android.net.Uri.parse("content://mms/inbox"), columns,
                     "date >= ? AND date < ?", new String[]{String.valueOf(from / 1000), String.valueOf(to / 1000)}, "date DESC");
-        } catch (SecurityException e) { throw e; } catch (Exception e) { return; } // Some devices have no MMS provider.
-        if (cursor == null) return;
+        } catch (SecurityException e) { throw e; } catch (Exception e) { return "열 수 없음 (" + describe(e) + ")"; } // Some devices have no MMS provider.
+        if (cursor == null) return "저장소 없음";
+        int rows = 0, empty = 0;
         try (Cursor c = cursor) {
             while (c.moveToNext()) {
+                rows++;
                 String id = c.getString(0); long date = c.getLong(1) * 1000L;
                 String body = RichMessageText.toPlainText(mmsText(id));
-                if (body.isEmpty()) continue;
+                if (body.isEmpty()) { empty++; continue; }
                 out.add(new RawMessage("mms:" + id, mmsSender(id), body, date));
             }
+        }
+        return "이 달 " + rows + "건" + (empty > 0 ? " (글자 없는 이미지 MMS " + empty + "건 제외)" : "");
+    }
+
+    private static String describe(Throwable e) {
+        String m = e.getMessage();
+        return e.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : ": " + (m.length() > 120 ? m.substring(0, 120) + "…" : m));
+    }
+
+    /** What each message store returned, shown in the import result so a missing source can be diagnosed. */
+    private static final class ReadReport {
+        int sms, mms, rcs, smsMatched, mmsMatched, rcsMatched;
+        String mmsStatus = "", rcsUri = "content://im/chat", rcsStatus = "시도 안 함", rcsColumns = "";
+        long rcsTotalRows = -1, rcsDateMin = 0, rcsDateMax = 0;
+        List<CardAccount> cards = new ArrayList<>();
+
+        void count(String key, boolean matched) {
+            if (key.startsWith("sms:")) { if (matched) smsMatched++; else sms++; }
+            else if (key.startsWith("mms:")) { if (matched) mmsMatched++; else mms++; }
+            else if (key.startsWith("rcs:")) { if (matched) rcsMatched++; else rcs++; }
+        }
+
+        String summary() {
+            return "읽은 메시지: SMS " + sms + "건(카드 일치 " + smsMatched + ") · MMS " + mms + "건(카드 일치 " + mmsMatched + ") · RCS "
+                    + (rcsTotalRows < 0 ? rcsStatus : rcs + "건(카드 일치 " + rcsMatched + ")");
+        }
+
+        String details() {
+            SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.KOREA);
+            StringBuilder b = new StringBuilder("[읽기 진단]\n");
+            b.append("· SMS: 이 달 ").append(sms).append("건\n");
+            b.append("· MMS: ").append(mmsStatus).append("\n");
+            b.append("· RCS (").append(rcsUri).append("): ").append(rcsStatus).append("\n");
+            if (rcsTotalRows >= 0) {
+                b.append("   전체 ").append(rcsTotalRows).append("행");
+                if (rcsDateMin > 0) b.append(", 날짜 범위 ").append(f.format(new java.util.Date(rcsDateMin))).append(" ~ ").append(f.format(new java.util.Date(rcsDateMax)));
+                b.append("\n");
+            }
+            if (!rcsColumns.isEmpty()) b.append("   열: ").append(rcsColumns).append("\n");
+            b.append("· 등록 카드: ");
+            for (int i = 0; i < cards.size(); i++) {
+                CardAccount c = cards.get(i);
+                if (i > 0) b.append(", ");
+                b.append(c.name).append("(").append(c.issuer.isEmpty() ? "카드사 없음" : c.issuer).append(" ").append(c.lastFour.isEmpty() ? "끝자리 없음" : c.lastFour).append(")");
+            }
+            return b.toString();
         }
     }
 
@@ -678,26 +730,38 @@ public final class MainActivity extends Activity {
      * expose received RCS chats at content://im/chat. Column names vary, so they are looked up by name,
      * and any refusal or missing provider is ignored (the SMS/MMS results are still shown).
      */
-    private void readRcsInbox(long from, long to, List<RawMessage> out) {
+    private void readRcsInbox(long from, long to, List<RawMessage> out, ReadReport report) {
         Cursor cursor;
-        try { cursor = getContentResolver().query(android.net.Uri.parse("content://im/chat"), null, null, null, null); }
-        catch (Throwable e) { return; }
-        if (cursor == null) return;
+        try { cursor = getContentResolver().query(android.net.Uri.parse(report.rcsUri), null, null, null, null); }
+        catch (SecurityException e) { report.rcsStatus = "접근 거부 (" + describe(e) + ")"; return; }
+        catch (Throwable e) { report.rcsStatus = "열 수 없음 (" + describe(e) + ")"; return; }
+        if (cursor == null) { report.rcsStatus = "저장소 없음 (이 기기에는 해당 RCS 저장소가 없어요)"; return; }
         try (Cursor c = cursor) {
+            report.rcsColumns = String.join(", ", c.getColumnNames());
+            report.rcsTotalRows = c.getCount();
             int body = column(c, "body", "text", "content", "message"), address = column(c, "address", "sender", "from_address", "recipients");
             int date = column(c, "date", "timestamp", "date_sent");
             int id = column(c, "_id");
-            if (body < 0 || date < 0) return;
-            int rows = 0;
+            if (body < 0 || date < 0) {
+                report.rcsStatus = "열 이름이 달라 읽지 못함 (" + (body < 0 ? "본문 열 없음" : "") + (body < 0 && date < 0 ? ", " : "") + (date < 0 ? "날짜 열 없음" : "") + ")";
+                return;
+            }
+            int rows = 0, inMonth = 0, emptyBody = 0;
             while (c.moveToNext() && rows++ < 20000) {
                 long when = c.getLong(date); if (when > 0 && when < 100_000_000_000L) when *= 1000L; // seconds → ms
+                if (when > 0) {
+                    if (report.rcsDateMin == 0 || when < report.rcsDateMin) report.rcsDateMin = when;
+                    if (when > report.rcsDateMax) report.rcsDateMax = when;
+                }
                 if (when < from || when >= to) continue;
+                inMonth++;
                 String text = RichMessageText.toPlainText(c.getString(body));
-                if (text == null || text.trim().isEmpty()) continue;
+                if (text == null || text.trim().isEmpty()) { emptyBody++; continue; }
                 String key = "rcs:" + (id >= 0 ? c.getString(id) : String.valueOf(when));
                 out.add(new RawMessage(key, address >= 0 ? c.getString(address) : "", text, when));
             }
-        } catch (Throwable ignored) { }
+            report.rcsStatus = "읽음 (이 달 " + inMonth + "건" + (emptyBody > 0 ? ", 본문 비어 있음 " + emptyBody + "건" : "") + ")";
+        } catch (Throwable e) { report.rcsStatus = "읽는 중 오류 (" + describe(e) + ")"; }
     }
 
     private static int column(Cursor c, String... names) {
@@ -745,7 +809,7 @@ public final class MainActivity extends Activity {
     }
 
     /** README: every message of the month is listed; recognized card approvals first and pre-selected. */
-    private void showSmsCandidates(int year, int month, ArrayList<SmsImportCandidate> unsorted, int scanned, String rateError) {
+    private void showSmsCandidates(int year, int month, ArrayList<SmsImportCandidate> unsorted, int scanned, String rateError, ReadReport report) {
         ArrayList<SmsImportCandidate> candidates = new ArrayList<>(unsorted);
         Collections.sort(candidates, (x, y) -> {
             int rx = x.parsed ? 0 : (x.approvalLike ? 1 : 2), ry = y.parsed ? 0 : (y.approvalLike ? 1 : 2);
@@ -781,7 +845,11 @@ public final class MainActivity extends Activity {
         TextView titleView = text(title, 16, "#1F2430", true);
         header.addView(titleView);
         TextView subtitle = text("인식 " + recognized + "건 · 체크한 문자만 등록돼요", 12, "#6B7280", false);
-        header.addView(subtitle, margin(0, 2, 0, 6));
+        header.addView(subtitle, margin(0, 2, 0, 2));
+        TextView sources = text(report.summary() + "  ›  진단 보기", 11, "#6758E0", false);
+        sources.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("문자 읽기 진단")
+                .setMessage(report.summary() + "\n\n" + report.details()).setPositiveButton("닫기", null).show());
+        header.addView(sources, margin(0, 0, 0, 6));
         CheckBox selectAll = new CheckBox(this); selectAll.setText("전체 선택");
         header.addView(selectAll);
         boolean[] syncing = {false};
