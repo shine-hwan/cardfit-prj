@@ -118,13 +118,12 @@ public final class MainActivity extends Activity {
         content.addView(text("카드 결제 예정 현황", 20, "#171A2B", true));
         content.addView(text("각 카드 다음 결제월 기준 · 할부 월 납입액 포함", 11, "#898DA0", false), margin(0, 4, 0, 14));
 
-        long now = System.currentTimeMillis(); long total = totalCardAmount(cards, tx, now); long cardLimitTotal = 0;
-        for (CardAccount c : cards) cardLimitTotal += c.monthlyLimit;
-        long limit = store.globalMonthlyLimit() > 0 ? store.globalMonthlyLimit() : cardLimitTotal;
+        long now = System.currentTimeMillis(); long total = totalCardAmount(cards, tx, now);
+        long limit = store.globalMonthlyLimit(); // 등록 카드 한도의 합
         LinearLayout summary = panel("#302750", 22); summary.setOrientation(LinearLayout.VERTICAL); summary.setPadding(dp(19), dp(18), dp(19), dp(18));
         summary.addView(text("전체 카드 다음 결제 예정액", 12, "#D9D4F4", false));
         summary.addView(text(CardMath.won(total), 29, Color.WHITE, true), margin(0, 5, 0, 3));
-        summary.addView(text((store.globalMonthlyLimit() > 0 ? "전체 설정 한도 " : "카드별 한도 합계 ") + CardMath.won(limit), 11, "#D9D4F4", false));
+        summary.addView(text("전체 한도(카드 한도 합계) " + CardMath.won(limit), 11, "#D9D4F4", false));
         ProgressBar overall = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); overall.setMax(100);
         overall.setProgress(CardMath.progress(total, limit)); overall.setProgressTintList(android.content.res.ColorStateList.valueOf(color("#F2BC67")));
         overall.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x55FFFFFF));
@@ -148,10 +147,10 @@ public final class MainActivity extends Activity {
         else for (CardAccount card : cards) content.addView(cardView(card, tx), margin(0, 0, 0, 10));
 
         int globalPct = CardMath.usagePercent(total, limit);
-        if (store.globalMonthlyLimit() > 0 && globalPct >= 80) {
+        if (limit > 0 && globalPct >= 80) {
             LinearLayout alert = panel("#FFF7E9", 15); alert.setOrientation(LinearLayout.VERTICAL); alert.setPadding(dp(15), dp(13), dp(15), dp(13));
             alert.addView(text("⚡  전체 결제 한도 " + globalPct + "%", 13, "#8F5B18", true));
-            alert.addView(text("설정한 월 한도 " + CardMath.won(limit) + " 중 " + CardMath.won(total) + " · 할부 포함", 11, "#967B56", false), margin(0, 5, 0, 0));
+            alert.addView(text("카드 한도 합계 " + CardMath.won(limit) + " 중 " + CardMath.won(total) + " · 할부 포함", 11, "#967B56", false), margin(0, 5, 0, 0));
             content.addView(alert, margin(0, 0, 0, 17));
         }
 
@@ -197,8 +196,8 @@ public final class MainActivity extends Activity {
         content.addView(text("가계부 데이터는 이 기기에 암호화해 보관하며 외부 서버로 보내지 않습니다.", 11, "#898DA0", false), margin(0, 4, 0, 15));
         LinearLayout overall = panel(Color.WHITE, 17); overall.setOrientation(LinearLayout.VERTICAL); overall.setPadding(dp(16), dp(15), dp(16), dp(15));
         overall.addView(text("전체 카드 월 결제 한도", 14, "#171A2B", true));
-        overall.addView(text(store.globalMonthlyLimit() > 0 ? CardMath.won(store.globalMonthlyLimit()) + " · 다음 결제 예정액 합산" : "미설정 · 카드별 한도만 적용 중", 11, "#707589", false), margin(0, 5, 0, 10));
-        Button global = button("전체 한도와 알림 기준 설정", "#EEEAFE", "#6758E0"); global.setOnClickListener(v -> openGlobalLimitEditor()); overall.addView(global);
+        overall.addView(text(store.globalMonthlyLimit() > 0 ? CardMath.won(store.globalMonthlyLimit()) + " · 등록 카드 한도 합계 (카드 탭에서 카드별로 변경)" : "카드에 월 한도를 입력하면 그 합계가 전체 한도가 돼요", 11, "#707589", false), margin(0, 5, 0, 10));
+        Button global = button("전체 한도 알림 기준 설정", "#EEEAFE", "#6758E0"); global.setOnClickListener(v -> openGlobalLimitEditor()); overall.addView(global);
         content.addView(overall, margin(0, 0, 0, 11));
         LinearLayout permission = panel(Color.WHITE, 17); permission.setOrientation(LinearLayout.VERTICAL); permission.setPadding(dp(16), dp(15), dp(16), dp(15));
         permission.addView(text("문자 승인 자동 등록", 14, "#171A2B", true));
@@ -375,19 +374,16 @@ public final class MainActivity extends Activity {
 
     private void openGlobalLimitEditor() {
         LinearLayout form = form();
-        EditText limit = moneyField("전체 카드 월 결제 한도 (0 또는 공란은 끔)", store.globalMonthlyLimit());
+        long sum = store.globalMonthlyLimit();
         CheckBox a80 = check("전체 80% 알림", store.globalAlert80()), a90 = check("전체 90% 알림", store.globalAlert90()), a100 = check("전체 100% 알림", store.globalAlert100());
-        form.addView(text("카드별 다음 결제 예정액을 합산해 적용합니다. 할부 월 납입액도 포함됩니다.", 11, "#707589", false), margin(0, 0, 0, 9));
-        addField(form, "전체 월 한도", limit); form.addView(a80); form.addView(a90); form.addView(a100);
+        form.addView(text("전체 한도는 등록한 카드의 월 한도를 모두 더한 금액이에요. 카드별 한도를 바꾸면 자동으로 바뀝니다.", 11, "#707589", false), margin(0, 0, 0, 9));
+        form.addView(text("현재 전체 한도: " + (sum > 0 ? CardMath.won(sum) : "없음 (카드 한도 미입력)"), 15, "#171A2B", true), margin(0, 0, 0, 12));
+        form.addView(a80); form.addView(a90); form.addView(a100);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("전체 월 결제 한도")
                 .setView(form).setNegativeButton("취소", null).setPositiveButton("저장", null).create();
         dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
-            try {
-                long amount = moneyValue(limit);
-                if (amount < 0) throw new IllegalArgumentException("한도는 0원 이상 입력해 주세요.");
-                if (!store.saveGlobalLimit(amount, a80.isChecked(), a90.isChecked(), a100.isChecked())) throw new IllegalArgumentException("한도를 저장하지 못했습니다.");
-                dialog.dismiss(); checkCurrentUsageAlerts(); render(); toast(amount == 0 ? "전체 결제 한도를 껐어요." : "전체 결제 한도를 저장했어요.");
-            } catch (Exception e) { toast(e.getMessage() == null ? "한도 금액을 확인해 주세요." : e.getMessage()); }
+            if (!store.saveGlobalLimit(sum, a80.isChecked(), a90.isChecked(), a100.isChecked())) { toast("알림 기준을 저장하지 못했습니다."); return; }
+            dialog.dismiss(); checkCurrentUsageAlerts(); render(); toast("전체 한도 알림 기준을 저장했어요.");
         }));
         dialog.show();
     }

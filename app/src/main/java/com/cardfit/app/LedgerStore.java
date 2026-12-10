@@ -42,7 +42,12 @@ public final class LedgerStore {
     public synchronized List<CardAccount> cards() { return new ArrayList<>(cards); }
     public synchronized List<LedgerTransaction> transactions() { return new ArrayList<>(transactions); }
     public synchronized String loadError() { return loadError; }
-    public synchronized long globalMonthlyLimit() { return globalMonthlyLimit; }
+    /** Overall limit = sum of the registered cards' monthly limits (no separate value is entered). */
+    public synchronized long globalMonthlyLimit() {
+        long sum = 0;
+        for (CardAccount card : cards) sum += Math.max(0, card.monthlyLimit);
+        return sum;
+    }
     public synchronized boolean globalAlert80() { return globalAlert80; }
     public synchronized boolean globalAlert90() { return globalAlert90; }
     public synchronized boolean globalAlert100() { return globalAlert100; }
