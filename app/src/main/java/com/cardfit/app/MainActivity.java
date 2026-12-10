@@ -40,7 +40,9 @@ import java.util.Map;
 import java.util.TreeMap;
 
 public final class MainActivity extends Activity {
-    private static final int TAB_HOME = 0, TAB_HISTORY = 1, TAB_CARDS = 2, TAB_SETTINGS = 3;
+    private static final int TAB_HOME = 0, TAB_HISTORY = 1, TAB_CARDS = 2, TAB_SETTINGS = 3, TAB_MONTHLY = 4;
+    /** Payment month shown in the 월별 tab (first day 00:00); null → the current payment month. */
+    private Calendar monthlyTarget;
     private static final int REQUEST_NOTIFICATIONS = 601;
     private static final int REQUEST_SMS_HISTORY = 602;
     private int tab = TAB_HOME;
@@ -88,7 +90,8 @@ public final class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this); scroll.setFillViewport(false); scroll.setClipToPadding(false); scroll.setBackgroundColor(color("#F5F6FA"));
         content = new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(18), dp(12), dp(18), dp(26));
         scroll.addView(content); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (tab == TAB_HOME) renderHome(); else if (tab == TAB_HISTORY) renderHistory(); else if (tab == TAB_CARDS) renderCards(); else renderSettings();
+        if (tab == TAB_HOME) renderHome(); else if (tab == TAB_HISTORY) renderHistory(); else if (tab == TAB_MONTHLY) renderMonthly();
+        else if (tab == TAB_CARDS) renderCards(); else renderSettings();
         root.addView(buildNavigation(), new LinearLayout.LayoutParams(-1, dp(68)));
     }
 
@@ -102,12 +105,15 @@ public final class MainActivity extends Activity {
 
     private View buildNavigation() {
         LinearLayout nav = new LinearLayout(this); nav.setOrientation(LinearLayout.HORIZONTAL); nav.setGravity(Gravity.CENTER); nav.setBackgroundColor(Color.WHITE); nav.setElevation(dp(8));
-        String[] labels = {"홈", "내역", "카드", "설정"}; String[] icons = {"⌂", "▤", "▣", "⚙"};
+        int[] tabs = {TAB_HOME, TAB_HISTORY, TAB_MONTHLY, TAB_CARDS, TAB_SETTINGS};
+        String[] labels = {"홈", "내역", "월별", "카드", "설정"}; String[] icons = {"⌂", "▤", "▦", "▣", "⚙"};
         for (int i = 0; i < labels.length; i++) {
-            final int index = i; LinearLayout item = new LinearLayout(this); item.setOrientation(LinearLayout.VERTICAL); item.setGravity(Gravity.CENTER);
-            TextView icon = text(icons[i], 19, tab == i ? "#6758E0" : "#9B9EAD", true); icon.setGravity(Gravity.CENTER);
-            TextView title = text(labels[i], 10, tab == i ? "#6758E0" : "#9B9EAD", tab == i); title.setGravity(Gravity.CENTER);
-            item.addView(icon, new LinearLayout.LayoutParams(-1, -2)); item.addView(title, new LinearLayout.LayoutParams(-1, -2)); item.setOnClickListener(v -> { tab = index; render(); });
+            final int index = tabs[i]; boolean on = tab == index;
+            LinearLayout item = new LinearLayout(this); item.setOrientation(LinearLayout.VERTICAL); item.setGravity(Gravity.CENTER);
+            TextView icon = text(icons[i], 19, on ? "#6758E0" : "#9B9EAD", true); icon.setGravity(Gravity.CENTER);
+            TextView title = text(labels[i], 10, on ? "#6758E0" : "#9B9EAD", on); title.setGravity(Gravity.CENTER);
+            item.addView(icon, new LinearLayout.LayoutParams(-1, -2)); item.addView(title, new LinearLayout.LayoutParams(-1, -2));
+            item.setOnClickListener(v -> { if (index == TAB_MONTHLY && tab != TAB_MONTHLY) monthlyTarget = null; tab = index; render(); });
             nav.addView(item, new LinearLayout.LayoutParams(0, -1, 1));
         }
         return nav;
@@ -129,7 +135,8 @@ public final class MainActivity extends Activity {
         overall.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x55FFFFFF));
         summary.addView(overall, margin(0, 14, 0, 7));
         int pct = CardMath.usagePercent(total, limit);
-        summary.addView(text("전체 한도 사용률 " + pct + "%", 10, "#E5E1F8", false));
+        summary.addView(text("전체 한도 사용률 " + pct + "%  ·  월별 결제 내역 보기 ›", 10, "#E5E1F8", false));
+        summary.setOnClickListener(v -> { monthlyTarget = null; tab = TAB_MONTHLY; render(); });
         content.addView(summary, margin(0, 0, 0, 16));
 
         CardAccount nearest = null; int nearestPct = 0;
@@ -163,6 +170,103 @@ public final class MainActivity extends Activity {
         sms.addView(text(isListenerEnabled() ? "연결됨 · 새 카드 승인·취소 문자를 자동 등록해요" : "알림 접근을 연결하면 새 카드 승인·취소 문자를 자동 등록해요", 11, "#577467", false), margin(0, 4, 0, 8));
         Button connect = button(isListenerEnabled() ? "연결 설정 열기" : "문자 알림 연결", "#D8F0E5", "#287D5D");
         connect.setOnClickListener(v -> openListenerSettings()); sms.addView(connect); content.addView(sms, margin(0, 8, 0, 0));
+    }
+
+    /** 월별 결제 내역: per payment month, each card's billed amount vs. its limit, then the items billed that month. */
+    private void renderMonthly() {
+        List<CardAccount> cards = store.cards(); List<LedgerTransaction> tx = sortedTransactions(); long now = System.currentTimeMillis();
+        if (monthlyTarget == null) {
+            monthlyTarget = cards.isEmpty() ? Calendar.getInstance() : CardMath.paymentMonthForNow(cards.get(0), now);
+            monthlyTarget.set(Calendar.DAY_OF_MONTH, 1); monthlyTarget.set(Calendar.HOUR_OF_DAY, 0); monthlyTarget.set(Calendar.MINUTE, 0);
+            monthlyTarget.set(Calendar.SECOND, 0); monthlyTarget.set(Calendar.MILLISECOND, 0);
+        }
+        Calendar target = monthlyTarget;
+        content.addView(text("월별 결제 내역", 20, "#171A2B", true));
+        content.addView(text("결제월 기준 · 할부는 그 달 납입 회차만, 취소는 차감해서 합산해요.", 11, "#898DA0", false), margin(0, 4, 0, 12));
+
+        LinearLayout selector = horizontal(); selector.setGravity(Gravity.CENTER_VERTICAL);
+        Button prev = button("◀", "#EEEAFE", "#6758E0"), next = button("▶", "#EEEAFE", "#6758E0");
+        prev.setOnClickListener(v -> { monthlyTarget.add(Calendar.MONTH, -1); render(); });
+        next.setOnClickListener(v -> { monthlyTarget.add(Calendar.MONTH, 1); render(); });
+        TextView monthLabel = text(target.get(Calendar.YEAR) + "년 " + (target.get(Calendar.MONTH) + 1) + "월 결제", 17, "#171A2B", true);
+        monthLabel.setGravity(Gravity.CENTER);
+        selector.addView(prev, new LinearLayout.LayoutParams(dp(52), dp(42))); selector.addView(monthLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        selector.addView(next, new LinearLayout.LayoutParams(dp(52), dp(42)));
+        content.addView(selector, margin(0, 0, 0, 12));
+        if (cards.isEmpty()) { emptyCard("등록된 카드가 없어요", "카드를 등록하면 결제월별로 정리해 보여드려요.", "카드 등록", () -> openCardEditor(null)); return; }
+
+        long total = 0, limitSum = 0; long[] amounts = new long[cards.size()];
+        for (int i = 0; i < cards.size(); i++) {
+            amounts[i] = CardMath.amountForPaymentMonth(cards.get(i), tx, target);
+            total += amounts[i]; limitSum += Math.max(0, cards.get(i).monthlyLimit);
+        }
+        int totalPct = CardMath.usagePercent(total, limitSum);
+
+        // 1) 총정리
+        LinearLayout summary = panel("#302750", 22); summary.setOrientation(LinearLayout.VERTICAL); summary.setPadding(dp(19), dp(17), dp(19), dp(17));
+        summary.addView(text("전체 카드 결제 금액", 12, "#D9D4F4", false));
+        summary.addView(text(CardMath.won(total), 27, Color.WHITE, true), margin(0, 4, 0, 3));
+        summary.addView(text("카드 한도 합계 " + CardMath.won(limitSum) + " · 한도율 " + totalPct + "%", 11, "#D9D4F4", false));
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); bar.setMax(100); bar.setProgress(Math.min(100, totalPct));
+        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(color("#F2BC67")));
+        bar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x55FFFFFF));
+        summary.addView(bar, margin(0, 12, 0, 0));
+        content.addView(summary, margin(0, 0, 0, 12));
+
+        // 2) 카드별 사용금액 · 한도율
+        LinearLayout table = panel(Color.WHITE, 17); table.setOrientation(LinearLayout.VERTICAL); table.setPadding(dp(15), dp(14), dp(15), dp(10));
+        table.addView(text("카드별 정리", 14, "#171A2B", true), margin(0, 0, 0, 8));
+        SimpleDateFormat md = new SimpleDateFormat("M.d", Locale.KOREA);
+        for (int i = 0; i < cards.size(); i++) {
+            CardAccount c = cards.get(i); int pct = CardMath.usagePercent(amounts[i], c.monthlyLimit);
+            LinearLayout row = horizontal(); row.setGravity(Gravity.CENTER_VERTICAL);
+            row.addView(text(c.name + (c.lastFour.isEmpty() ? "" : " · " + c.lastFour), 12, "#171A2B", true), new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(text(CardMath.won(amounts[i]), 13, "#171A2B", true));
+            table.addView(row, margin(0, 6, 0, 2));
+            Calendar due = (Calendar) target.clone(); due.set(Calendar.DAY_OF_MONTH, Math.min(c.paymentDay, due.getActualMaximum(Calendar.DAY_OF_MONTH)));
+            String period = md.format(CardMath.periodStartForPaymentMonth(target, c).getTime()) + "–" + md.format(CardMath.periodEndForPaymentMonth(target, c).getTime());
+            table.addView(text(period + " 사용분 · " + (due.get(Calendar.MONTH) + 1) + "월 " + due.get(Calendar.DAY_OF_MONTH) + "일 결제 · "
+                    + (c.monthlyLimit > 0 ? "한도 " + CardMath.won(c.monthlyLimit) + " · " + pct + "%" : "한도 미설정"), 10, pct >= 90 ? "#D58035" : "#777B8D", pct >= 90));
+            ProgressBar meter = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); meter.setMax(100); meter.setProgress(Math.min(100, pct));
+            meter.setProgressTintList(android.content.res.ColorStateList.valueOf(color(pct >= 100 ? "#E66D78" : pct >= 80 ? "#F1A64E" : "#6758E0")));
+            meter.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(color("#EEF0F5")));
+            table.addView(meter, margin(0, 4, 0, 6));
+        }
+        content.addView(table, margin(0, 0, 0, 14));
+
+        // 3) 카드별 결제 항목
+        boolean any = false;
+        for (int i = 0; i < cards.size(); i++) {
+            CardAccount c = cards.get(i); ArrayList<View> rows = new ArrayList<>();
+            for (LedgerTransaction t : tx) {
+                if (!c.id.equals(t.cardId) || !LedgerTransaction.EXPENSE.equals(t.kind)) continue;
+                int offset = CardMath.monthDistance(CardMath.paymentMonthForTransaction(t.dateMillis, c), target);
+                long billed; String note;
+                if (t.amount < 0) { if (offset != 0) continue; billed = t.amount; note = "취소"; }
+                else if (t.installmentMonths > 1) {
+                    if (offset < 0 || offset >= t.installmentMonths) continue;
+                    billed = CardMath.installmentPart(t.amount, t.installmentMonths, offset);
+                    note = "할부 " + (offset + 1) + "/" + t.installmentMonths + "회 · 총 " + CardMath.won(t.amount);
+                } else { if (offset != 0) continue; billed = t.amount; note = "일시불"; }
+                rows.add(monthItemRow(t, billed, note));
+            }
+            if (rows.isEmpty()) continue;
+            any = true;
+            content.addView(text(c.name + " · " + rows.size() + "건 · " + CardMath.won(amounts[i]), 14, "#171A2B", true), margin(2, 4, 0, 7));
+            for (View r : rows) content.addView(r, margin(0, 0, 0, 7));
+        }
+        if (!any) content.addView(text("이 달에 결제할 카드 내역이 없어요.", 12, "#898DA0", false), margin(2, 4, 0, 0));
+    }
+
+    private View monthItemRow(LedgerTransaction t, long billed, String note) {
+        LinearLayout row = panel(Color.WHITE, 13); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(12), dp(9), dp(12), dp(9));
+        LinearLayout middle = new LinearLayout(this); middle.setOrientation(LinearLayout.VERTICAL);
+        middle.addView(text(t.merchant, 12, "#171A2B", true));
+        middle.addView(text(CardMath.dateTime(t.dateMillis) + " · " + note, 9, "#898DA0", false), margin(0, 3, 0, 0));
+        row.addView(middle, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(text((billed < 0 ? "−" : "") + CardMath.won(Math.abs(billed)), 12, billed < 0 ? "#3A9D78" : "#171A2B", true));
+        row.setOnClickListener(v -> openTransactionEditor(t));
+        return row;
     }
 
     private void renderHistory() {
