@@ -94,7 +94,7 @@ public final class MainActivity extends Activity {
 
     private View buildHeader() {
         LinearLayout bar = new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL); bar.setPadding(dp(22), dp(8), dp(18), dp(2));
-        TextView brand = text("card", 22, "#171A2B", true); TextView fit = text("fit", 22, "#6758E0", true);
+        TextView brand = text("카드결제", 21, "#171A2B", true); TextView fit = text("관리", 21, "#6758E0", true);
         LinearLayout logo = horizontal(); logo.addView(brand); logo.addView(fit); bar.addView(logo, new LinearLayout.LayoutParams(0, -2, 1));
         Button add = button("＋ 카드 등록", "#EEEAFE", "#6758E0"); add.setOnClickListener(v -> openCardEditor(null));
         bar.addView(add); return bar;
