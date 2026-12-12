@@ -12,18 +12,14 @@ import java.util.Locale;
 import java.util.TreeMap;
 
 /**
- * Reads message-app notification text locally. Message bodies are never written to disk;
+ * Reads notification text (문자 앱, 카카오톡 알림톡, 카드사 앱 — see {@link NoticeSources}) locally.
+ * Approvals of registered cards are linked to the card; others are kept as "미등록 카드" for review. Message bodies are never written to disk;
  * only the parsed merchant, amount, date and card are stored (encrypted).
  * Only public FX reference data is requested for USD approvals.
  */
 public final class CardNoticeListenerService extends NotificationListenerService {
     /** MessagingStyle notifications repeat older unread messages; only look at recent ones. */
     private static final long RECENT_WINDOW_MS = 10L * 60 * 1000;
-
-    private static final String[] KNOWN_MESSAGE_APPS = {
-            "com.samsung.android.messaging", "com.google.android.apps.messaging", "com.android.mms",
-            "com.android.messaging", "com.lge.message", "com.skt.prod.messaging", "com.kt.mms",
-            "com.lguplus.message", "com.lguplus.mms", "com.sec.mms"};
 
     private static final class IncomingMessage {
         final String sender; final String text; final long time;
@@ -32,32 +28,59 @@ public final class CardNoticeListenerService extends NotificationListenerService
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
-        if (sbn == null || sbn.getNotification() == null || !isLikelyMessagingPackage(sbn.getPackageName())) return;
+        if (sbn == null || sbn.getNotification() == null) return;
+        String channel = NoticeSources.channelOf(this, sbn.getPackageName());
+        if (channel == null || !NoticeSources.enabled(this, channel)) return;
         Notification n = sbn.getNotification();
         if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return; // The child notification carries the real text.
+        if ((n.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;   // Music players, downloads, etc.
         boolean handled = false;
-        for (IncomingMessage message : extractMessages(n, sbn.getPostTime())) handled |= handle(message);
-        if (handled) return;
+        for (IncomingMessage message : extractMessages(n, sbn.getPostTime())) handled |= handle(message, channel);
+        if (handled || !NoticeSources.SMS.equals(channel)) return;
         // RCS "카드 메시지" (rich cards): the per-message text is often only "카드 메시지" or a title, while
         // the description sits in other notification fields or only in the drawn layout. Read all of it.
         IncomingMessage all = allVisibleText(n, sbn.getPostTime());
-        if (all != null) handle(all);
+        if (all != null) handle(all, channel);
     }
 
-    /** @return true when the message was recognized as an approval for a registered card. */
-    private boolean handle(IncomingMessage message) {
+    /** @return true when the message was recognized as a card approval and stored (or was a duplicate). */
+    private boolean handle(IncomingMessage message, String channel) {
         if (message.text.isEmpty()) return false;
-        // Only messages for a registered card (issuer + last 4 digits) are registered.
-        List<CardAccount> cards = new LedgerStore(this).cards();
-        if (cards.isEmpty()) return false;
-        CardAccount card = CardMatcher.matchRegistered(cards, message.sender, message.text);
-        if (card == null) return false;
+        // Cheap text checks first: with KakaoTalk / app notifications many unrelated notices arrive.
         if (!BankNoticeParser.isCardApprovalOrCancellation(message.sender, message.text)) return false;
+        String body = message.sender + "\n" + message.text;
+        String detectedIssuer = BankNoticeParser.issuer(message.text);
+        if (detectedIssuer.isEmpty() || !BankNoticeParser.issuerNearStart(message.text, detectedIssuer)) {
+            detectedIssuer = BankNoticeParser.issuer(body);
+            if (!BankNoticeParser.issuerNearStart(body, detectedIssuer)) detectedIssuer = "";
+        }
+        if (NoticeSources.KAKAO.equals(channel)) {
+            // KakaoTalk carries private chats too: only 알림톡 whose chat title is a card company / bank.
+            String title = message.sender.toLowerCase(Locale.KOREA);
+            boolean financeChannel = title.contains("카드") || title.contains("은행") || title.contains("뱅크")
+                    || title.contains("card") || title.contains("bank") || title.contains("페이");
+            if (BankNoticeParser.issuer(message.sender).isEmpty() || !financeChannel) return false;
+        } else if (!NoticeSources.SMS.equals(channel) && detectedIssuer.isEmpty()) {
+            return false; // Other apps: the card company must be named at the start.
+        }
+
+        LedgerStore store = new LedgerStore(this);
+        List<CardAccount> cards = store.cards();
+        CardAccount card = CardMatcher.matchRegistered(cards, message.sender, message.text);
+        String four = card != null && card.lastFour != null ? card.lastFour : BankNoticeParser.lastFour(message.text);
+        if (card == null) {
+            if (detectedIssuer.isEmpty() || !NoticeSources.saveUnregistered(this)) return false;
+            if (store.isIgnoredCard(detectedIssuer + "|" + four)) return true; // Recognized, deliberately not stored.
+        }
         LedgerTransaction transaction = BankNoticeParser.parseHistory(message.sender, message.text, message.time, true);
         // Unsupported formats are not stored: the user can share the message to CardFit instead (see README).
         if (transaction == null) return false;
-        transaction.source = "문자 자동";
-        transaction.cardId = card.id;
+        transaction.source = NoticeSources.sourceLabel(channel);
+        transaction.cardId = card == null ? "" : card.id;
+        transaction.detectedIssuer = detectedIssuer;
+        transaction.detectedLastFour = four;
+        if (card == null) transaction.memo = "미등록 카드 · " + detectedIssuer + (four.isEmpty() ? "" : " " + four) + " · " + transaction.source;
+        else transaction.memo = transaction.source + " 등록";
 
         if (transaction.amount == 0 && "USD".equals(transaction.foreignCurrency)) {
             // USD → KRW at the approval-date reference rate, then register in won.
@@ -74,11 +97,11 @@ public final class CardNoticeListenerService extends NotificationListenerService
                     }
                 }
                 if (!converted) pending.memo = String.format(Locale.KOREA, "환율 확인 필요 · USD %,.2f (원화 금액을 입력해 주세요)", Math.abs(pending.foreignAmount));
-                saveTransaction(card.id, pending);
+                saveTransaction(pending);
             }, "cardfit-usd-rate").start();
             return true;
         }
-        saveTransaction(card.id, transaction);
+        saveTransaction(transaction);
         return true;
     }
 
@@ -176,15 +199,24 @@ public final class CardNoticeListenerService extends NotificationListenerService
 
     private static String text(CharSequence value) { return value == null ? "" : value.toString().trim(); }
 
-    private void saveTransaction(String cardId, LedgerTransaction transaction) {
+    private void saveTransaction(LedgerTransaction transaction) {
         synchronized (CardNoticeListenerService.class) {
             LedgerStore store = new LedgerStore(this);
-            CardAccount match = store.card(cardId);
-            if (match == null) return; // Card was deleted meanwhile.
-            List<CardAccount> cards = store.cards();
-            transaction.cardId = match.id;
-            if (isDuplicate(transaction, store.transactions())) return;
+            CardAccount match = transaction.cardId.isEmpty() ? null : store.card(transaction.cardId);
+            if (!transaction.cardId.isEmpty() && match == null) return; // Card was deleted meanwhile.
+            LedgerTransaction existing = findDuplicate(transaction, store.transactions());
+            if (existing != null) {
+                // The same approval came by another route. If the earlier copy had no card but this one does
+                // (e.g. 알림톡 without digits, then SMS with the last 4), link the earlier copy to the card.
+                if (match != null && existing.cardId.isEmpty()) {
+                    existing.cardId = match.id;
+                    store.updateTransaction(existing);
+                }
+                return;
+            }
 
+            if (match == null) { store.addTransaction(transaction); return; } // 미등록 카드: no limit / usage alerts.
+            List<CardAccount> cards = store.cards();
             long now = System.currentTimeMillis();
             long oldAmount = CardMath.currentAmount(match, store.transactions(), now);
             long oldOverall = overallAmount(cards, store.transactions());
@@ -204,16 +236,21 @@ public final class CardNoticeListenerService extends NotificationListenerService
      * within 10 minutes. Two real purchases of equal amount from the same route are kept.
      */
     static boolean isDuplicate(LedgerTransaction candidate, List<LedgerTransaction> existing) {
+        return findDuplicate(candidate, existing) != null;
+    }
+
+    static LedgerTransaction findDuplicate(LedgerTransaction candidate, List<LedgerTransaction> existing) {
         for (LedgerTransaction item : existing) {
-            if (candidate.fingerprint != null && !candidate.fingerprint.isEmpty() && candidate.fingerprint.equals(item.fingerprint)) return true;
+            if (candidate.fingerprint != null && !candidate.fingerprint.isEmpty() && candidate.fingerprint.equals(item.fingerprint)) return item;
             if (candidate.amount == 0 && candidate.foreignAmount == 0) continue;
             if (String.valueOf(candidate.source).equals(item.source) || "수동".equals(item.source)) continue;
+            if (!candidate.detectedIssuer.isEmpty() && !item.detectedIssuer.isEmpty() && !candidate.detectedIssuer.equals(item.detectedIssuer)) continue;
             boolean sameAmount = candidate.amount != 0 ? candidate.amount == item.amount
                     : (item.foreignAmount != 0 && Math.abs(candidate.foreignAmount - item.foreignAmount) < 0.005);
             boolean sameCard = candidate.cardId.isEmpty() || item.cardId.isEmpty() || candidate.cardId.equals(item.cardId);
-            if (sameAmount && sameCard && Math.abs(candidate.dateMillis - item.dateMillis) <= RECENT_WINDOW_MS) return true;
+            if (sameAmount && sameCard && Math.abs(candidate.dateMillis - item.dateMillis) <= RECENT_WINDOW_MS) return item;
         }
-        return false;
+        return null;
     }
 
     private long overallAmount(List<CardAccount> cards, List<LedgerTransaction> transactions) {
@@ -222,10 +259,4 @@ public final class CardNoticeListenerService extends NotificationListenerService
         return total;
     }
 
-    private boolean isLikelyMessagingPackage(String packageName) {
-        if (packageName == null) return false;
-        String p = packageName.toLowerCase(Locale.ROOT);
-        for (String known : KNOWN_MESSAGE_APPS) if (p.equals(known)) return true;
-        return p.contains("messaging") || p.contains("message") || p.contains("sms") || p.contains("mms");
-    }
 }

@@ -3,6 +3,14 @@
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- App names of notifying apps (to recognize 카드사 앱 by their "…카드" label). Launcher apps only. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_cardfit"
@@ -25,7 +33,7 @@
         </activity>
         <service
             android:name=".CardNoticeListenerService"
-            android:label="카드 승인 문자 자동 등록"
+            android:label="카드 승인 알림 자동 등록"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
             android:exported="true">
             <intent-filter>

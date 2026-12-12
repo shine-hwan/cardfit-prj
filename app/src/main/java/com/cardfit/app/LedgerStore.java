@@ -27,6 +27,8 @@ public final class LedgerStore {
     private final ArrayList<CardAccount> cards = new ArrayList<>();
     private final ArrayList<LedgerTransaction> transactions = new ArrayList<>();
     private final HashSet<String> alertedThresholds = new HashSet<>();
+    /** Unregistered cards ("삼성|1234") the user chose to ignore: their notices are no longer stored. */
+    private final HashSet<String> ignoredCards = new HashSet<>();
     private long globalMonthlyLimit;
     private boolean globalAlert80 = true, globalAlert90 = true, globalAlert100 = true;
     private String loadError = "";
@@ -89,6 +91,45 @@ public final class LedgerStore {
         return persist();
     }
 
+    /** Deletes many transactions with a single encrypted write. @return number removed, or -1 when saving failed. */
+    public synchronized int deleteTransactions(java.util.Collection<String> ids) {
+        if (ids == null || ids.isEmpty()) return 0;
+        HashSet<String> set = new HashSet<>(ids); int removed = 0;
+        for (int i = transactions.size() - 1; i >= 0; i--) if (set.contains(transactions.get(i).id)) { transactions.remove(i); removed++; }
+        if (removed == 0) return 0;
+        return persist() ? removed : -1;
+    }
+
+    /**
+     * Links stored unregistered approvals to a (newly) registered card: same card company and the same
+     * last 4 digits, or no digits in the notice when this is the only registered card of that company.
+     * @return number of transactions linked.
+     */
+    public synchronized int assignUnregistered(CardAccount card) {
+        if (card == null || card.issuer == null || card.issuer.trim().isEmpty()) return 0;
+        String four = card.lastFour == null ? "" : card.lastFour.replaceAll("\\D", "");
+        String canonical = BankNoticeParser.issuer(card.issuer);
+        if (canonical.isEmpty()) canonical = card.issuer.trim();
+        int sameIssuerCards = 0;
+        for (CardAccount c : cards) if (CardMatcher.sameIssuer(c.issuer, canonical)) sameIssuerCards++;
+        int linked = 0;
+        for (LedgerTransaction t : transactions) {
+            if (!t.isUnregisteredCard() || !CardMatcher.sameIssuer(card.issuer, t.detectedIssuer)) continue;
+            boolean digits = !four.isEmpty() && four.equals(t.detectedLastFour);
+            boolean noDigits = t.detectedLastFour.isEmpty() && sameIssuerCards <= 1;
+            if (digits || noDigits) { t.cardId = card.id; linked++; }
+        }
+        ignoredCards.remove(canonical + "|" + four);
+        if (linked > 0 && !persist()) return 0;
+        return linked;
+    }
+
+    public synchronized boolean isIgnoredCard(String key) { return ignoredCards.contains(key); }
+    public synchronized int ignoredCardCount() { return ignoredCards.size(); }
+    public synchronized boolean ignoreCards(java.util.Collection<String> keys) { ignoredCards.addAll(keys); return persist(); }
+    public synchronized boolean unignoreCards(java.util.Collection<String> keys) { ignoredCards.removeAll(keys); return persist(); }
+    public synchronized boolean clearIgnoredCards() { ignoredCards.clear(); return persist(); }
+
     public synchronized boolean hasAlert(String key) { return alertedThresholds.contains(key); }
     public synchronized boolean markAlert(String key) { alertedThresholds.add(key); return persist(); }
 
@@ -102,6 +143,8 @@ public final class LedgerStore {
         if (ta != null) for (int i = 0; i < ta.length(); i++) transactions.add(LedgerTransaction.fromJson(ta.getJSONObject(i)));
         JSONArray aa = root.optJSONArray("alerts");
         if (aa != null) for (int i = 0; i < aa.length(); i++) alertedThresholds.add(aa.getString(i));
+        JSONArray ia = root.optJSONArray("ignoredCards");
+        if (ia != null) for (int i = 0; i < ia.length(); i++) ignoredCards.add(ia.getString(i));
     }
 
     private boolean persist() {
@@ -110,6 +153,7 @@ public final class LedgerStore {
             for (CardAccount c : cards) ca.put(c.toJson());
             for (LedgerTransaction t : transactions) ta.put(t.toJson());
             for (String a : alertedThresholds) aa.put(a);
+            JSONArray ia = new JSONArray(); for (String k : ignoredCards) ia.put(k); root.put("ignoredCards", ia);
             root.put("cards", ca); root.put("transactions", ta); root.put("alerts", aa);
             root.put("globalLimit", globalMonthlyLimit); root.put("global80", globalAlert80); root.put("global90", globalAlert90); root.put("global100", globalAlert100);
             return prefs.edit().putString(DATA, encrypt(root.toString())).commit();

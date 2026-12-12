@@ -50,6 +50,17 @@ public final class MainActivity extends Activity {
     private LinearLayout root;
     private LinearLayout content;
     private TextView smsStatus;
+    private static final int FILTER_ALL = 0, FILTER_REGISTERED = 1, FILTER_UNREGISTERED = 2;
+    /** 내역 tab: which transactions are listed. */
+    private int historyFilter = FILTER_ALL;
+    private ScrollView scrollView;
+    private int renderedTab = -1;
+    /** 내역 tab selection mode for bulk delete. */
+    private boolean selecting;
+    private final java.util.LinkedHashSet<String> selected = new java.util.LinkedHashSet<>();
+    /** Last bulk delete, kept until the tab changes so it can be undone. */
+    private ArrayList<LedgerTransaction> undoTransactions = new ArrayList<>();
+    private ArrayList<String> undoIgnored = new ArrayList<>();
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -87,12 +98,14 @@ public final class MainActivity extends Activity {
         setContentView(root);
         root.requestApplyInsets();
         root.addView(buildHeader(), new LinearLayout.LayoutParams(-1, dp(62)));
-        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(false); scroll.setClipToPadding(false); scroll.setBackgroundColor(color("#F5F6FA"));
+        int keepScroll = scrollView != null && renderedTab == tab ? scrollView.getScrollY() : 0; renderedTab = tab;
+        ScrollView scroll = new ScrollView(this); scrollView = scroll; scroll.setFillViewport(false); scroll.setClipToPadding(false); scroll.setBackgroundColor(color("#F5F6FA"));
         content = new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(18), dp(12), dp(18), dp(26));
         scroll.addView(content); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         if (tab == TAB_HOME) renderHome(); else if (tab == TAB_HISTORY) renderHistory(); else if (tab == TAB_MONTHLY) renderMonthly();
         else if (tab == TAB_CARDS) renderCards(); else renderSettings();
         root.addView(buildNavigation(), new LinearLayout.LayoutParams(-1, dp(68)));
+        if (keepScroll > 0) scroll.post(() -> scroll.scrollTo(0, keepScroll)); // e.g. while selecting items
     }
 
     private View buildHeader() {
@@ -113,7 +126,11 @@ public final class MainActivity extends Activity {
             TextView icon = text(icons[i], 19, on ? "#6758E0" : "#9B9EAD", true); icon.setGravity(Gravity.CENTER);
             TextView title = text(labels[i], 10, on ? "#6758E0" : "#9B9EAD", on); title.setGravity(Gravity.CENTER);
             item.addView(icon, new LinearLayout.LayoutParams(-1, -2)); item.addView(title, new LinearLayout.LayoutParams(-1, -2));
-            item.setOnClickListener(v -> { if (index == TAB_MONTHLY && tab != TAB_MONTHLY) monthlyTarget = null; tab = index; render(); });
+            item.setOnClickListener(v -> {
+                if (index == TAB_MONTHLY && tab != TAB_MONTHLY) monthlyTarget = null;
+                if (index != tab) { selecting = false; selected.clear(); undoTransactions.clear(); undoIgnored.clear(); }
+                tab = index; render();
+            });
             nav.addView(item, new LinearLayout.LayoutParams(0, -1, 1));
         }
         return nav;
@@ -123,6 +140,14 @@ public final class MainActivity extends Activity {
         List<CardAccount> cards = store.cards(); List<LedgerTransaction> tx = sortedTransactions();
         content.addView(text("카드 결제 예정 현황", 20, "#171A2B", true));
         content.addView(text("각 카드 다음 결제월 기준 · 할부 월 납입액 포함", 11, "#898DA0", false), margin(0, 4, 0, 14));
+        int unregistered = 0; for (LedgerTransaction t : tx) if (t.isUnregisteredCard()) unregistered++;
+        if (unregistered > 0) {
+            LinearLayout hint = panel("#FFF3E6", 15); hint.setOrientation(LinearLayout.VERTICAL); hint.setPadding(dp(15), dp(12), dp(15), dp(12));
+            hint.addView(text("미등록 카드 승인 " + unregistered + "건", 13, "#9A5A16", true));
+            hint.addView(text("등록하지 않은 카드의 승인 알림이에요. 카드로 등록하거나 한 번에 삭제할 수 있어요 ›", 11, "#9A7650", false), margin(0, 4, 0, 0));
+            hint.setOnClickListener(v -> { tab = TAB_HISTORY; historyFilter = FILTER_UNREGISTERED; selecting = false; selected.clear(); render(); });
+            content.addView(hint, margin(0, 0, 0, 14));
+        }
 
         long now = System.currentTimeMillis(); long total = totalCardAmount(cards, tx, now);
         long limit = store.globalMonthlyLimit(); // 등록 카드 한도의 합
@@ -166,9 +191,9 @@ public final class MainActivity extends Activity {
         else for (int i = 0; i < Math.min(3, tx.size()); i++) content.addView(transactionView(tx.get(i)), margin(0, 0, 0, 8));
 
         LinearLayout sms = panel("#ECF8F3", 15); sms.setOrientation(LinearLayout.VERTICAL); sms.setPadding(dp(15), dp(13), dp(15), dp(13));
-        sms.addView(text("문자 승인 자동 등록", 13, "#245F4B", true));
-        sms.addView(text(isListenerEnabled() ? "연결됨 · 새 카드 승인·취소 문자를 자동 등록해요" : "알림 접근을 연결하면 새 카드 승인·취소 문자를 자동 등록해요", 11, "#577467", false), margin(0, 4, 0, 8));
-        Button connect = button(isListenerEnabled() ? "연결 설정 열기" : "문자 알림 연결", "#D8F0E5", "#287D5D");
+        sms.addView(text("카드 승인 알림 자동 등록", 13, "#245F4B", true));
+        sms.addView(text(isListenerEnabled() ? "연결됨 · " + enabledSourcesLabel() + " 승인·취소 알림을 자동 등록해요" : "알림 접근을 연결하면 문자·카톡·카드사 앱의 승인 알림을 자동 등록해요", 11, "#577467", false), margin(0, 4, 0, 8));
+        Button connect = button(isListenerEnabled() ? "연결 설정 열기" : "알림 접근 연결", "#D8F0E5", "#287D5D");
         connect.setOnClickListener(v -> openListenerSettings()); sms.addView(connect); content.addView(sms, margin(0, 8, 0, 0));
     }
 
@@ -271,21 +296,158 @@ public final class MainActivity extends Activity {
 
     private void renderHistory() {
         content.addView(text("거래 내역", 20, "#171A2B", true));
-        content.addView(text("메모는 선택 입력이에요 · 할부는 결제월별 납입액으로 반영돼요.", 11, "#898DA0", false), margin(0, 4, 0, 13));
-        LinearLayout actions = horizontal(); Button income = button("＋ 수입 등록", "#E8F6F0", "#2C8D67");
-        Button expense = button("－ 지출 등록", "#6758E0", "#FFFFFF");
-        income.setOnClickListener(v -> openTransactionEditor(null, LedgerTransaction.INCOME));
-        expense.setOnClickListener(v -> openTransactionEditor(null, LedgerTransaction.EXPENSE));
-        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(0, dp(44), 1); actionParams.rightMargin = dp(6); actions.addView(income, actionParams);
-        LinearLayout.LayoutParams expenseParams = new LinearLayout.LayoutParams(0, dp(44), 1); expenseParams.leftMargin = dp(6); actions.addView(expense, expenseParams);
-        content.addView(actions, margin(0, 0, 0, 13));
-        Button importSms = button("▣  월별 문자 내역 불러오기", "#EEEAFE", "#6758E0"); importSms.setOnClickListener(v -> openMonthlySmsImport());
-        content.addView(importSms, margin(0, 0, 0, 8));
-        Button pasteSms = button("📋  문자 붙여넣어 등록", "#E8F6F0", "#2C8D67"); pasteSms.setOnClickListener(v -> openPasteMessage());
-        content.addView(pasteSms, margin(0, 0, 0, 12));
-        List<LedgerTransaction> tx = sortedTransactions();
-        if (tx.isEmpty()) emptyCard("내역이 비어 있어요", "수입 또는 지출을 직접 등록할 수 있어요.", "지출 등록", () -> openTransactionEditor(null, LedgerTransaction.EXPENSE));
+        content.addView(text("메모는 선택 입력이에요 · 할부는 결제월별 납입액으로 반영돼요. 길게 누르면 여러 건을 선택할 수 있어요.", 11, "#898DA0", false), margin(0, 4, 0, 13));
+        if (!selecting) {
+            LinearLayout actions = horizontal(); Button income = button("＋ 수입 등록", "#E8F6F0", "#2C8D67");
+            Button expense = button("－ 지출 등록", "#6758E0", "#FFFFFF");
+            income.setOnClickListener(v -> openTransactionEditor(null, LedgerTransaction.INCOME));
+            expense.setOnClickListener(v -> openTransactionEditor(null, LedgerTransaction.EXPENSE));
+            LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(0, dp(44), 1); actionParams.rightMargin = dp(6); actions.addView(income, actionParams);
+            LinearLayout.LayoutParams expenseParams = new LinearLayout.LayoutParams(0, dp(44), 1); expenseParams.leftMargin = dp(6); actions.addView(expense, expenseParams);
+            content.addView(actions, margin(0, 0, 0, 13));
+            Button importSms = button("▣  월별 문자 내역 불러오기", "#EEEAFE", "#6758E0"); importSms.setOnClickListener(v -> openMonthlySmsImport());
+            content.addView(importSms, margin(0, 0, 0, 8));
+            Button pasteSms = button("📋  문자 붙여넣어 등록", "#E8F6F0", "#2C8D67"); pasteSms.setOnClickListener(v -> openPasteMessage());
+            content.addView(pasteSms, margin(0, 0, 0, 12));
+        }
+        if (!undoTransactions.isEmpty()) {
+            LinearLayout undo = panel("#303348", 14); undo.setGravity(Gravity.CENTER_VERTICAL); undo.setPadding(dp(14), dp(8), dp(8), dp(8));
+            undo.addView(text(undoTransactions.size() + "건을 삭제했어요", 12, Color.WHITE, false), new LinearLayout.LayoutParams(0, -2, 1));
+            Button restore = button("되돌리기", "#4A4E66", "#FFFFFF"); restore.setOnClickListener(v -> undoDelete()); undo.addView(restore);
+            content.addView(undo, margin(0, 0, 0, 10));
+        }
+
+        List<LedgerTransaction> all = sortedTransactions();
+        int registered = 0, unregistered = 0;
+        for (LedgerTransaction t : all) { if (isRegisteredCard(t)) registered++; else if (t.isUnregisteredCard()) unregistered++; }
+        LinearLayout chips = horizontal();
+        String[] chipLabels = {"전체 " + all.size(), "등록 카드 " + registered, "미등록 " + unregistered};
+        for (int i = 0; i < chipLabels.length; i++) {
+            final int filter = i; boolean on = historyFilter == i;
+            String bg = on ? (i == FILTER_UNREGISTERED ? "#D98A2B" : "#6758E0") : "#FFFFFF";
+            String fg = on ? "#FFFFFF" : (i == FILTER_UNREGISTERED && unregistered > 0 ? "#B26A1C" : "#5F6378");
+            Button chip = button(chipLabels[i], bg, fg);
+            chip.setOnClickListener(v -> { historyFilter = filter; selected.clear(); render(); });
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, dp(38), 1); if (i < 2) cp.rightMargin = dp(6); chips.addView(chip, cp);
+        }
+        content.addView(chips, margin(0, 0, 0, 10));
+
+        List<LedgerTransaction> tx = new ArrayList<>();
+        for (LedgerTransaction t : all) {
+            if (historyFilter == FILTER_REGISTERED && !isRegisteredCard(t)) continue;
+            if (historyFilter == FILTER_UNREGISTERED && !t.isUnregisteredCard()) continue;
+            tx.add(t);
+        }
+        selected.retainAll(ids(tx));
+
+        // Selection / bulk delete bar
+        LinearLayout bar = horizontal(); bar.setGravity(Gravity.CENTER_VERTICAL);
+        if (selecting) {
+            boolean allOn = !tx.isEmpty() && selected.size() == tx.size();
+            Button toggle = button(allOn ? "선택 해제" : "전체 선택", "#EEEAFE", "#6758E0");
+            toggle.setOnClickListener(v -> { if (allOn) selected.clear(); else selected.addAll(ids(tx)); render(); });
+            Button delete = button("삭제 (" + selected.size() + ")", selected.isEmpty() ? "#F1F2F7" : "#D9534F", selected.isEmpty() ? "#9B9EAD" : "#FFFFFF");
+            delete.setOnClickListener(v -> { if (!selected.isEmpty()) confirmDelete(new ArrayList<>(selected), "선택한 내역"); });
+            Button done = button("완료", "#F1F2F7", "#5F6378"); done.setOnClickListener(v -> { selecting = false; selected.clear(); render(); });
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, dp(40), 1); bp.rightMargin = dp(6);
+            bar.addView(toggle, bp);
+            LinearLayout.LayoutParams dpm = new LinearLayout.LayoutParams(0, dp(40), 1); dpm.rightMargin = dp(6); bar.addView(delete, dpm);
+            bar.addView(done, new LinearLayout.LayoutParams(dp(70), dp(40)));
+        } else if (!tx.isEmpty()) {
+            bar.addView(text(tx.size() + "건", 12, "#707589", true), new LinearLayout.LayoutParams(0, -2, 1));
+            if (historyFilter == FILTER_UNREGISTERED) {
+                Button deleteAll = button("미등록 전체 삭제", "#FCE9E8", "#C2413D");
+                deleteAll.setOnClickListener(v -> confirmDelete(ids(tx), "미등록 카드 내역 전체"));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(36)); lp.rightMargin = dp(6); bar.addView(deleteAll, lp);
+            }
+            Button select = button("선택", "#EEEAFE", "#6758E0"); select.setOnClickListener(v -> { selecting = true; selected.clear(); render(); });
+            bar.addView(select, new LinearLayout.LayoutParams(-2, dp(36)));
+        }
+        if (bar.getChildCount() > 0) content.addView(bar, margin(0, 0, 0, 10));
+
+        if (historyFilter == FILTER_UNREGISTERED && !selecting) renderUnregisteredGroups(tx);
+
+        if (tx.isEmpty()) {
+            if (historyFilter == FILTER_UNREGISTERED) emptyCard("미등록 카드 내역이 없어요", "등록하지 않은 카드의 승인 알림이 오면 여기에 모여요.", "전체 내역 보기", () -> { historyFilter = FILTER_ALL; render(); });
+            else if (historyFilter == FILTER_REGISTERED) emptyCard("등록 카드 내역이 없어요", "카드 승인 알림이 오면 자동으로 등록돼요.", "전체 내역 보기", () -> { historyFilter = FILTER_ALL; render(); });
+            else emptyCard("내역이 비어 있어요", "수입 또는 지출을 직접 등록할 수 있어요.", "지출 등록", () -> openTransactionEditor(null, LedgerTransaction.EXPENSE));
+        }
         for (LedgerTransaction item : tx) content.addView(transactionView(item), margin(0, 0, 0, 8));
+    }
+
+    private boolean isRegisteredCard(LedgerTransaction t) { return !t.cardId.isEmpty() && store.card(t.cardId) != null; }
+
+    private static ArrayList<String> ids(List<LedgerTransaction> list) {
+        ArrayList<String> out = new ArrayList<>(); for (LedgerTransaction t : list) out.add(t.id); return out;
+    }
+
+    /** One panel per unregistered card (card company + last 4): count, total, register as card, delete. */
+    private void renderUnregisteredGroups(List<LedgerTransaction> tx) {
+        java.util.LinkedHashMap<String, ArrayList<LedgerTransaction>> groups = new java.util.LinkedHashMap<>();
+        for (LedgerTransaction t : tx) {
+            ArrayList<LedgerTransaction> g = groups.get(t.unregisteredKey());
+            if (g == null) { g = new ArrayList<>(); groups.put(t.unregisteredKey(), g); }
+            g.add(t);
+        }
+        for (Map.Entry<String, ArrayList<LedgerTransaction>> e : groups.entrySet()) {
+            ArrayList<LedgerTransaction> items = e.getValue(); LedgerTransaction first = items.get(0);
+            long sum = 0; for (LedgerTransaction t : items) sum += t.amount;
+            LinearLayout box = panel("#FFF8F0", 15); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(14), dp(12), dp(14), dp(12));
+            box.addView(text(unregisteredCardLabel(first), 13, "#8A4E12", true));
+            box.addView(text(items.size() + "건 · 합계 " + CardMath.won(sum) + " · 최근 " + CardMath.dateTime(first.dateMillis), 11, "#9A7650", false), margin(0, 4, 0, 9));
+            LinearLayout row = horizontal();
+            Button register = button("카드로 등록", "#D98A2B", "#FFFFFF");
+            register.setOnClickListener(v -> {
+                CardAccount template = new CardAccount();
+                template.issuer = first.detectedIssuer; template.lastFour = first.detectedLastFour;
+                template.name = first.detectedIssuer + "카드" + (first.detectedLastFour.isEmpty() ? "" : " " + first.detectedLastFour);
+                openCardEditor(null, template);
+            });
+            Button delete = button("이 카드 내역 삭제", "#FCE9E8", "#C2413D");
+            delete.setOnClickListener(v -> confirmDelete(ids(items), unregisteredCardLabel(first) + " 내역"));
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(0, dp(38), 1); rp.rightMargin = dp(6); row.addView(register, rp);
+            row.addView(delete, new LinearLayout.LayoutParams(0, dp(38), 1));
+            box.addView(row); content.addView(box, margin(0, 0, 0, 10));
+        }
+    }
+
+    private String unregisteredCardLabel(LedgerTransaction t) {
+        return t.detectedIssuer + " · " + (t.detectedLastFour.isEmpty() ? "카드번호 없음" : "끝자리 " + t.detectedLastFour);
+    }
+
+    /** Asks before deleting; unregistered cards in the set can be ignored so their notices stop being stored. */
+    private void confirmDelete(List<String> idList, String what) {
+        if (idList.isEmpty()) return;
+        java.util.HashSet<String> idSet = new java.util.HashSet<>(idList);
+        java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
+        for (LedgerTransaction t : store.transactions()) if (idSet.contains(t.id) && t.isUnregisteredCard()) keys.add(t.unregisteredKey());
+        LinearLayout form = form();
+        form.addView(text(what + " " + idList.size() + "건을 삭제해요. 삭제한 내역은 합계와 한도 계산에서 빠지고, 내역 화면 위쪽의 ‘되돌리기’로 복구할 수 있어요.", 12, "#44485C", false));
+        CheckBox ignore = check("이 미등록 카드(" + keys.size() + "개)의 승인 알림은 앞으로 저장하지 않기", true);
+        if (!keys.isEmpty()) form.addView(ignore, margin(0, 10, 0, 0));
+        new AlertDialog.Builder(this).setTitle(idList.size() + "건을 삭제할까요?").setView(form)
+                .setNegativeButton("취소", null)
+                .setPositiveButton("삭제", (d, w) -> {
+                    ArrayList<LedgerTransaction> removed = new ArrayList<>();
+                    for (LedgerTransaction t : store.transactions()) if (idSet.contains(t.id)) removed.add(t);
+                    int count = store.deleteTransactions(idList);
+                    if (count < 0) { toast("삭제를 저장하지 못했어요."); return; }
+                    ArrayList<String> ignored = new ArrayList<>();
+                    if (!keys.isEmpty() && ignore.isChecked()) {
+                        for (String k : keys) if (!store.isIgnoredCard(k)) ignored.add(k);
+                        store.ignoreCards(ignored);
+                    }
+                    undoTransactions = removed; undoIgnored = ignored;
+                    selecting = false; selected.clear(); render();
+                }).show();
+    }
+
+    private void undoDelete() {
+        int restored = 0;
+        for (LedgerTransaction t : undoTransactions) if (store.addTransaction(t)) restored++;
+        if (!undoIgnored.isEmpty()) store.unignoreCards(undoIgnored);
+        undoTransactions = new ArrayList<>(); undoIgnored = new ArrayList<>();
+        toast(restored + "건을 되돌렸어요."); render();
     }
 
     private void renderCards() {
@@ -306,9 +468,30 @@ public final class MainActivity extends Activity {
         Button global = button("전체 한도 알림 기준 설정", "#EEEAFE", "#6758E0"); global.setOnClickListener(v -> openGlobalLimitEditor()); overall.addView(global);
         content.addView(overall, margin(0, 0, 0, 11));
         LinearLayout permission = panel(Color.WHITE, 17); permission.setOrientation(LinearLayout.VERTICAL); permission.setPadding(dp(16), dp(15), dp(16), dp(15));
-        permission.addView(text("문자 승인 자동 등록", 14, "#171A2B", true));
-        permission.addView(text(isListenerEnabled() ? "켜짐 · 새 카드 승인·취소 문자를 등록합니다. 금액 인식 실패 건도 확인용 내역으로 저장합니다." : "꺼짐 · 문자 앱 알림 접근을 허용하면 새 카드 승인·취소 문자를 자동 등록합니다.", 11, "#707589", false), margin(0, 6, 0, 11));
-        Button link = button(isListenerEnabled() ? "문자 알림 접근 설정" : "알림 접근 허용하기", "#EEEAFE", "#6758E0");
+        permission.addView(text("카드 승인 알림 자동 등록", 14, "#171A2B", true));
+        permission.addView(text(isListenerEnabled() ? "켜짐 · 아래에서 고른 앱의 카드 승인·취소 알림을 등록합니다. 알림 본문은 기기 안에서만 읽고 저장하지 않아요." : "꺼짐 · 알림 접근을 허용하면 문자·카카오톡·카드사 앱의 승인·취소 알림을 자동 등록합니다.", 11, "#707589", false), margin(0, 6, 0, 8));
+        String[][] sources = {
+                {NoticeSources.SMS, "문자 (SMS·장문·RCS)"},
+                {NoticeSources.KAKAO, "카카오톡 알림톡 (카드사·은행 채널만)"},
+                {NoticeSources.CARD_APP, "카드사 앱 푸시"},
+                {NoticeSources.OTHER, "기타 모든 앱 (페이 앱 등 · 오인식 가능)"}};
+        for (String[] source : sources) {
+            CheckBox box = check(source[1], NoticeSources.enabled(this, source[0]));
+            box.setOnCheckedChangeListener((b, on) -> NoticeSources.setEnabled(this, source[0], on));
+            permission.addView(box);
+        }
+        CheckBox keepUnregistered = check("등록 안 된 카드 승인도 저장 (내역에 ‘미등록’으로 표시)", NoticeSources.saveUnregistered(this));
+        keepUnregistered.setOnCheckedChangeListener((b, on) -> NoticeSources.setSaveUnregistered(this, on));
+        permission.addView(keepUnregistered, margin(0, 4, 0, 8));
+        int ignoredCount = store.ignoredCardCount();
+        if (ignoredCount > 0) {
+            LinearLayout ignoredRow = horizontal(); ignoredRow.setGravity(Gravity.CENTER_VERTICAL);
+            ignoredRow.addView(text("저장하지 않는 미등록 카드 " + ignoredCount + "개", 11, "#707589", false), new LinearLayout.LayoutParams(0, -2, 1));
+            Button reset = button("초기화", "#F1F2F7", "#5F6378");
+            reset.setOnClickListener(v -> { store.clearIgnoredCards(); toast("미등록 카드 무시 목록을 비웠어요."); render(); });
+            ignoredRow.addView(reset); permission.addView(ignoredRow, margin(0, 0, 0, 8));
+        }
+        Button link = button(isListenerEnabled() ? "알림 접근 설정" : "알림 접근 허용하기", "#EEEAFE", "#6758E0");
         link.setOnClickListener(v -> openListenerSettings()); permission.addView(link); content.addView(permission, margin(0, 0, 0, 11));
 
         LinearLayout historyImport = panel(Color.WHITE, 17); historyImport.setOrientation(LinearLayout.VERTICAL); historyImport.setPadding(dp(16), dp(15), dp(16), dp(15));
@@ -418,7 +601,9 @@ public final class MainActivity extends Activity {
 
     private View transactionView(LedgerTransaction t) {
         CardAccount card = store.card(t.cardId);
-        String cardLabel = card != null ? card.name : ("문자 자동".equals(t.source) ? "카드 확인 필요" : "현금 / 계좌");
+        boolean unregistered = card == null && t.isUnregisteredCard();
+        String cardLabel = card != null ? card.name : unregistered ? "미등록 " + t.detectedIssuer + (t.detectedLastFour.isEmpty() ? "" : " " + t.detectedLastFour)
+                : (t.isAutoRegistered() ? "카드 확인 필요" : "현금 / 계좌");
         String installment = "";
         if (LedgerTransaction.EXPENSE.equals(t.kind) && t.installmentMonths > 1 && card != null) {
             int i = CardMath.installmentIndex(card, t, System.currentTimeMillis());
@@ -428,20 +613,33 @@ public final class MainActivity extends Activity {
                 installment = " · 할부 " + i + "/" + t.installmentMonths + "회 · 이번 결제 " + CardMath.won(part);
             } else installment = " · 할부 " + t.installmentMonths + "개월";
         }
-        LinearLayout row = panel(Color.WHITE, 15); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(12), dp(10), dp(12), dp(10));
-        TextView icon = text(LedgerTransaction.INCOME.equals(t.kind) ? "↑" : (t.source.equals("문자 자동") ? "✉" : "₩"), 15,
-                LedgerTransaction.INCOME.equals(t.kind) ? "#2C8D67" : "#685BDD", true); icon.setGravity(Gravity.CENTER); icon.setBackground(round("#F1EEFF", 11));
+        boolean isSelected = selecting && selected.contains(t.id);
+        LinearLayout row = panel(isSelected ? "#E6E1FF" : unregistered ? "#FFFBF6" : "#FFFFFF", 15); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        String glyph = LedgerTransaction.INCOME.equals(t.kind) ? "↑" : LedgerTransaction.SOURCE_KAKAO_AUTO.equals(t.source) ? "💬"
+                : LedgerTransaction.SOURCE_APP_AUTO.equals(t.source) ? "🔔" : t.isAutoRegistered() ? "✉" : "₩";
+        if (selecting) glyph = isSelected ? "✓" : "";
+        TextView icon = text(glyph, 15, isSelected ? "#FFFFFF" : LedgerTransaction.INCOME.equals(t.kind) ? "#2C8D67" : unregistered ? "#C77A26" : "#685BDD", true);
+        icon.setGravity(Gravity.CENTER); icon.setBackground(round(isSelected ? "#6758E0" : selecting ? "#E3E4EC" : unregistered ? "#FDEBD6" : "#F1EEFF", 11));
         LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(36), dp(36)); ip.rightMargin = dp(10); row.addView(icon, ip);
         LinearLayout middle = new LinearLayout(this); middle.setOrientation(LinearLayout.VERTICAL); middle.addView(text(t.merchant, 12, "#171A2B", true));
         String detail = t.memo == null ? "" : t.memo;
-        if (t.amount == 0 && "문자 자동".equals(t.source)) detail = "금액 확인 필요 · " + detail;
+        if (t.amount == 0 && t.isAutoRegistered()) detail = "금액 확인 필요 · " + detail;
         if (detail.length() > 55) detail = detail.substring(0, 55) + "…";
         middle.addView(text(CardMath.dateTime(t.dateMillis) + " · " + cardLabel + (detail.isEmpty() ? "" : " · " + detail) + installment, 9, "#898DA0", false), margin(0, 4, 0, 0));
         row.addView(middle, new LinearLayout.LayoutParams(0, -2, 1));
         boolean positive = LedgerTransaction.INCOME.equals(t.kind) || t.amount < 0;
-        String amountLabel = t.amount == 0 && "문자 자동".equals(t.source) ? "확인 필요" : (positive ? "+" : "−") + CardMath.won(Math.abs(t.amount));
-        row.addView(text(amountLabel, 11, t.amount == 0 ? "#D58035" : positive ? "#3A9D78" : "#171A2B", true));
-        row.setOnClickListener(v -> openTransactionEditor(t)); return row;
+        String amountLabel = t.amount == 0 && t.isAutoRegistered() ? "확인 필요" : (positive ? "+" : "−") + CardMath.won(Math.abs(t.amount));
+        row.addView(text(amountLabel, 11, t.amount == 0 ? "#D58035" : positive ? "#3A9D78" : unregistered ? "#9B9EAD" : "#171A2B", true));
+        row.setOnClickListener(v -> {
+            if (!selecting) { openTransactionEditor(t); return; }
+            if (!selected.remove(t.id)) selected.add(t.id);
+            render();
+        });
+        if (tab == TAB_HISTORY) row.setOnLongClickListener(v -> {
+            if (!selecting) { selecting = true; selected.clear(); }
+            selected.add(t.id); render(); return true;
+        });
+        return row;
     }
 
     private List<LedgerTransaction> sortedTransactions() {
@@ -461,8 +659,11 @@ public final class MainActivity extends Activity {
         Button btn = button(action, "#6758E0", "#FFFFFF"); btn.setOnClickListener(v -> click.run()); box.addView(btn); content.addView(box, margin(0, 0, 0, 13));
     }
 
-    private void openCardEditor(CardAccount existing) {
-        final CardAccount card = existing == null ? new CardAccount() : copy(existing);
+    private void openCardEditor(CardAccount existing) { openCardEditor(existing, null); }
+
+    /** @param template prefilled values for a new card (e.g. from an unregistered approval notice). */
+    private void openCardEditor(CardAccount existing, CardAccount template) {
+        final CardAccount card = existing != null ? copy(existing) : template != null ? template : new CardAccount();
         LinearLayout form = form();
         EditText issuer = field("카드사 (예: KB국민, 신한, 현대)", card.issuer, InputType.TYPE_CLASS_TEXT);
         EditText name = field("카드 이름", card.name, InputType.TYPE_CLASS_TEXT);
@@ -514,7 +715,9 @@ public final class MainActivity extends Activity {
                     card.paymentDay = day(payment, "결제일");
                     card.alert80 = a80.isChecked(); card.alert90 = a90.isChecked(); card.alert100 = a100.isChecked();
                     if (!store.saveCard(card)) throw new IllegalArgumentException("저장에 실패했어요.");
-                    dialog.dismiss(); checkCurrentUsageAlerts(); render(); toast("카드 설정을 저장했어요.");
+                    int linked = store.assignUnregistered(card);
+                    dialog.dismiss(); checkCurrentUsageAlerts(); render();
+                    toast(linked > 0 ? "카드를 저장하고 미등록 내역 " + linked + "건을 이 카드에 연결했어요." : "카드 설정을 저장했어요.");
                 } catch (Exception e) { toast(e.getMessage() == null ? "입력한 내용을 확인해 주세요." : e.getMessage()); }
             });
             if (existing != null) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(x -> new AlertDialog.Builder(this)
@@ -1251,6 +1454,15 @@ public final class MainActivity extends Activity {
         return CardNoticeListenerService.isDuplicate(candidate, existing);
     }
 
+    private String enabledSourcesLabel() {
+        ArrayList<String> on = new ArrayList<>();
+        if (NoticeSources.enabled(this, NoticeSources.SMS)) on.add("문자");
+        if (NoticeSources.enabled(this, NoticeSources.KAKAO)) on.add("카톡");
+        if (NoticeSources.enabled(this, NoticeSources.CARD_APP)) on.add("카드사 앱");
+        if (NoticeSources.enabled(this, NoticeSources.OTHER)) on.add("기타 앱");
+        return on.isEmpty() ? "선택한 앱 없음 ·" : android.text.TextUtils.join("·", on);
+    }
+
     private boolean isListenerEnabled() {
         String enabled = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
         String component = new ComponentName(this, CardNoticeListenerService.class).flattenToString();
@@ -1283,7 +1495,8 @@ public final class MainActivity extends Activity {
     private LedgerTransaction copy(LedgerTransaction t) {
         LedgerTransaction n = new LedgerTransaction(); n.id = t.id; n.cardId = t.cardId; n.merchant = t.merchant; n.amount = t.amount; n.dateMillis = t.dateMillis;
         n.memo = t.memo; n.kind = t.kind; n.installmentMonths = t.installmentMonths; n.source = t.source; n.fingerprint = t.fingerprint;
-        n.foreignCurrency = t.foreignCurrency; n.foreignAmount = t.foreignAmount; n.fxRate = t.fxRate; n.fxRateDate = t.fxRateDate; return n;
+        n.foreignCurrency = t.foreignCurrency; n.foreignAmount = t.foreignAmount; n.fxRate = t.fxRate; n.fxRateDate = t.fxRateDate;
+        n.detectedIssuer = t.detectedIssuer; n.detectedLastFour = t.detectedLastFour; return n;
     }
 
     private int day(EditText field, String label) {

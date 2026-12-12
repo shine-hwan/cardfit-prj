@@ -109,7 +109,7 @@ public final class CardMatcher {
         return false;
     }
 
-    private static boolean sameIssuer(String cardIssuer, String detected) {
+    static boolean sameIssuer(String cardIssuer, String detected) {
         if (detected == null || detected.isEmpty() || cardIssuer == null || cardIssuer.trim().isEmpty()) return false;
         String fromCard = BankNoticeParser.issuer(cardIssuer);
         if (!fromCard.isEmpty()) return fromCard.equals(detected);
