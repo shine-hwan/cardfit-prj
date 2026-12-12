@@ -46,7 +46,13 @@ public final class BankNoticeParser {
         boolean cardMarker = compact.contains("카드") || compact.contains("체크") || compact.contains("일시불")
                 || compact.contains("할부") || !issuer(raw).isEmpty();
         boolean currencyMarker = WON.matcher(raw).find() || USD.matcher(raw).find();
-        if (!approvalLike) return false;
+        if (!approvalLike) {
+            // Plain-text notices without "승인", e.g. "KB국민체크(1*2*) 홍*동님 12/12 14:30 10,000원 GS25 사용":
+            // a card marker, a won/USD amount and a use word together count as a card payment.
+            boolean useWord = compact.contains("사용") || compact.contains("결제") || compact.contains("이용") || compact.contains("구매");
+            boolean strongCard = compact.contains("카드") || compact.contains("체크") || !issuer(raw).isEmpty();
+            return strongCard && currencyMarker && useWord && !softReject(compact);
+        }
         if (softReject(compact)) return false;
         return cardMarker || currencyMarker;
     }

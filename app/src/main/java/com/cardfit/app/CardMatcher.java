@@ -88,6 +88,44 @@ public final class CardMatcher {
         return null;
     }
 
+    /**
+     * Strict match first; otherwise the card company named at the start of the message when exactly one
+     * registered card has that company and no card number in the message contradicts it (e.g. KB 체크
+     * "KB국민체크 홍*동님 … 사용" messages without digits). Returns null when unsure.
+     */
+    public static CardAccount resolve(List<CardAccount> cards, String sender, String content) {
+        CardAccount strict = matchRegistered(cards, sender, content);
+        if (strict != null || cards == null || cards.isEmpty()) return strict;
+        String body = content == null ? "" : content;
+        String text = (sender == null ? "" : sender) + "\n" + body;
+        String issuer = BankNoticeParser.issuer(body);
+        if (issuer.isEmpty() || !BankNoticeParser.issuerNearStart(body, issuer)) {
+            issuer = BankNoticeParser.issuer(text);
+            if (!BankNoticeParser.issuerNearStart(text, issuer)) return null;
+        }
+        CardAccount only = null;
+        for (CardAccount card : cards) {
+            if (!sameIssuer(card.issuer, issuer)) continue;
+            if (only != null) return null; // Several cards of this company: digits are needed.
+            only = card;
+        }
+        if (only == null) return null;
+        String four = only.lastFour == null ? "" : only.lastFour.replaceAll("\\D", "");
+        String shown = BankNoticeParser.lastFour(body);
+        if (!shown.isEmpty() && four.length() == 4 && !shown.equals(four)) return null; // Another card's number.
+        if (four.length() == 4 && hasMaskedGroup(text) && !maskedMatches(text, four) && !exactLastFour(text, four)) return null;
+        return only;
+    }
+
+    private static boolean hasMaskedGroup(String text) {
+        Matcher m = MASKED_GROUP.matcher(text);
+        while (m.find()) {
+            String g = m.group(1); int digits = g.replaceAll("\\D", "").length();
+            if (digits >= 2 && digits < 4) return true;
+        }
+        return false;
+    }
+
     /** The 4 digits standing alone — not part of a longer number, an amount ("1,234원") or a time. */
     private static boolean exactLastFour(String text, String four) {
         return Pattern.compile("(?<![\\d,.:])" + Pattern.quote(four) + "(?![\\d,.:])(?!\\s*원)").matcher(text).find();

@@ -61,6 +61,9 @@ public final class MainActivity extends Activity {
     /** Last bulk delete, kept until the tab changes so it can be undone. */
     private ArrayList<LedgerTransaction> undoTransactions = new ArrayList<>();
     private ArrayList<String> undoIgnored = new ArrayList<>();
+    /** Review list of new automatic registrations: shown at most once per app start unless reopened. */
+    private boolean reviewPostponed;
+    private AlertDialog reviewDialog;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -75,7 +78,67 @@ public final class MainActivity extends Activity {
         }
     }
 
-    @Override protected void onResume() { super.onResume(); if (root != null) { store = new LedgerStore(this); checkCurrentUsageAlerts(); render(); } }
+    @Override protected void onResume() {
+        super.onResume();
+        if (root != null) { store = new LedgerStore(this); checkCurrentUsageAlerts(); render(); }
+        if (!reviewPostponed) showAutoRegisteredReview();
+    }
+
+    /**
+     * 자동 등록 확인: every automatic registration since the last review, each with a checkbox. Checked items
+     * are deleted (not a card payment); the rest are kept and marked as reviewed.
+     */
+    private void showAutoRegisteredReview() {
+        if (reviewDialog != null && reviewDialog.isShowing()) return;
+        if (store == null) store = new LedgerStore(this);
+        List<LedgerTransaction> items = store.unreviewed();
+        if (items.isEmpty()) return;
+        LinearLayout list = new LinearLayout(this); list.setOrientation(LinearLayout.VERTICAL); list.setPadding(dp(18), dp(4), dp(18), dp(8));
+        list.addView(text("카드 결제로 판단해 자동 등록한 내역이에요. 결제가 아닌 항목을 체크하면 삭제돼요. 체크하지 않은 항목은 그대로 등록됩니다.", 12, "#5F6378", false), margin(0, 0, 0, 8));
+        CheckBox all = check("전체 선택", false); all.setTypeface(Typeface.DEFAULT_BOLD);
+        list.addView(all, margin(0, 0, 0, 4));
+        ArrayList<CheckBox> boxes = new ArrayList<>();
+        for (LedgerTransaction t : items) {
+            CardAccount card = store.card(t.cardId);
+            String cardName = card != null ? card.name : "미등록 " + (t.detectedIssuer.isEmpty() ? "카드" : t.detectedIssuer)
+                    + (t.detectedLastFour.isEmpty() ? "" : " " + t.detectedLastFour);
+            String amount = t.amount == 0 && t.foreignAmount != 0 ? String.format(Locale.KOREA, "USD %,.2f", Math.abs(t.foreignAmount))
+                    : t.amount == 0 ? "금액 확인 필요" : (t.amount < 0 ? "취소 " : "") + CardMath.won(Math.abs(t.amount));
+            CheckBox box = check(amount + " · " + t.merchant + "\n" + CardMath.dateTime(t.dateMillis) + " · " + cardName + " · " + t.source, false);
+            box.setTextSize(12); box.setPadding(dp(4), dp(6), 0, dp(6));
+            if (card == null) box.setBackground(round("#FFF8F0", 8));
+            boxes.add(box); list.addView(box, margin(0, 2, 0, 2));
+        }
+        ScrollView sc = new ScrollView(this); sc.addView(list);
+        reviewDialog = new AlertDialog.Builder(this).setTitle("새로 자동 등록된 내역 " + items.size() + "건")
+                .setView(sc).setNeutralButton("나중에", (d, w) -> { reviewPostponed = true; render(); })
+                .setPositiveButton("모두 맞아요", null).create();
+        Runnable updateButton = () -> {
+            int n = 0; for (CheckBox b : boxes) if (b.isChecked()) n++;
+            android.widget.Button ok = reviewDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            if (ok != null) ok.setText(n == 0 ? "모두 맞아요" : "체크한 " + n + "건 삭제");
+        };
+        boolean[] syncing = {false};
+        all.setOnCheckedChangeListener((b, on) -> { syncing[0] = true; for (CheckBox x : boxes) x.setChecked(on); syncing[0] = false; updateButton.run(); });
+        for (CheckBox b : boxes) b.setOnCheckedChangeListener((x, on) -> {
+            if (syncing[0]) return;
+            boolean every = true; for (CheckBox y : boxes) every &= y.isChecked();
+            all.setOnCheckedChangeListener(null); all.setChecked(every);
+            all.setOnCheckedChangeListener((c, v) -> { syncing[0] = true; for (CheckBox z : boxes) z.setChecked(v); syncing[0] = false; updateButton.run(); });
+            updateButton.run();
+        });
+        reviewDialog.setOnShowListener(v -> reviewDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
+            ArrayList<String> delete = new ArrayList<>(), keep = new ArrayList<>();
+            for (int i = 0; i < items.size(); i++) (boxes.get(i).isChecked() ? delete : keep).add(items.get(i).id);
+            if (!delete.isEmpty() && store.deleteTransactions(delete) < 0) { toast("삭제를 저장하지 못했어요."); return; }
+            store.markReviewed(keep);
+            reviewDialog.dismiss(); render();
+            toast(delete.isEmpty() ? keep.size() + "건을 확인했어요." : delete.size() + "건 삭제 · " + keep.size() + "건 등록 유지");
+        }));
+        reviewDialog.setCanceledOnTouchOutside(false);
+        reviewDialog.setOnCancelListener(d -> { reviewPostponed = true; render(); });
+        reviewDialog.show();
+    }
 
     private void checkCurrentUsageAlerts() {
         long now = System.currentTimeMillis(); List<LedgerTransaction> items = store.transactions();
@@ -140,6 +203,14 @@ public final class MainActivity extends Activity {
         List<CardAccount> cards = store.cards(); List<LedgerTransaction> tx = sortedTransactions();
         content.addView(text("카드 결제 예정 현황", 20, "#171A2B", true));
         content.addView(text("각 카드 다음 결제월 기준 · 할부 월 납입액 포함", 11, "#898DA0", false), margin(0, 4, 0, 14));
+        int pendingReview = store.unreviewed().size();
+        if (pendingReview > 0) {
+            LinearLayout review = panel("#EEEAFE", 15); review.setOrientation(LinearLayout.VERTICAL); review.setPadding(dp(15), dp(12), dp(15), dp(12));
+            review.addView(text("새로 자동 등록된 내역 " + pendingReview + "건 확인하기", 13, "#4B3FB8", true));
+            review.addView(text("카드 결제가 아닌 항목은 체크해서 삭제할 수 있어요 ›", 11, "#6B64A8", false), margin(0, 4, 0, 0));
+            review.setOnClickListener(v -> { reviewPostponed = false; showAutoRegisteredReview(); });
+            content.addView(review, margin(0, 0, 0, 12));
+        }
         int unregistered = 0; for (LedgerTransaction t : tx) if (t.isUnregisteredCard()) unregistered++;
         if (unregistered > 0) {
             LinearLayout hint = panel("#FFF3E6", 15); hint.setOrientation(LinearLayout.VERTICAL); hint.setPadding(dp(15), dp(12), dp(15), dp(12));
@@ -412,7 +483,7 @@ public final class MainActivity extends Activity {
     }
 
     private String unregisteredCardLabel(LedgerTransaction t) {
-        return t.detectedIssuer + " · " + (t.detectedLastFour.isEmpty() ? "카드번호 없음" : "끝자리 " + t.detectedLastFour);
+        return (t.detectedIssuer.isEmpty() ? "카드사 미확인" : t.detectedIssuer) + " · " + (t.detectedLastFour.isEmpty() ? "카드번호 없음" : "끝자리 " + t.detectedLastFour);
     }
 
     /** Asks before deleting; unregistered cards in the set can be ignored so their notices stop being stored. */
@@ -602,7 +673,7 @@ public final class MainActivity extends Activity {
     private View transactionView(LedgerTransaction t) {
         CardAccount card = store.card(t.cardId);
         boolean unregistered = card == null && t.isUnregisteredCard();
-        String cardLabel = card != null ? card.name : unregistered ? "미등록 " + t.detectedIssuer + (t.detectedLastFour.isEmpty() ? "" : " " + t.detectedLastFour)
+        String cardLabel = card != null ? card.name : unregistered ? "미등록 " + (t.detectedIssuer.isEmpty() ? "카드" : t.detectedIssuer) + (t.detectedLastFour.isEmpty() ? "" : " " + t.detectedLastFour)
                 : (t.isAutoRegistered() ? "카드 확인 필요" : "현금 / 계좌");
         String installment = "";
         if (LedgerTransaction.EXPENSE.equals(t.kind) && t.installmentMonths > 1 && card != null) {
@@ -1026,7 +1097,7 @@ public final class MainActivity extends Activity {
             for (RawMessage m : messages) {
                 // Only messages naming a registered card's issuer and last 4 digits are imported.
                 report.count(m.key, false);
-                CardAccount matched = CardMatcher.matchRegistered(registeredCards, m.address, m.body);
+                CardAccount matched = CardMatcher.resolve(registeredCards, m.address, m.body);
                 if (matched == null) { otherMessages++; report.sample(m); report.mms(m, "카드 불일치"); continue; }
                 report.count(m.key, true);
                 LedgerTransaction transaction = BankNoticeParser.parseHistory(m.address, m.body, m.date, true);
@@ -1496,7 +1567,7 @@ public final class MainActivity extends Activity {
         LedgerTransaction n = new LedgerTransaction(); n.id = t.id; n.cardId = t.cardId; n.merchant = t.merchant; n.amount = t.amount; n.dateMillis = t.dateMillis;
         n.memo = t.memo; n.kind = t.kind; n.installmentMonths = t.installmentMonths; n.source = t.source; n.fingerprint = t.fingerprint;
         n.foreignCurrency = t.foreignCurrency; n.foreignAmount = t.foreignAmount; n.fxRate = t.fxRate; n.fxRateDate = t.fxRateDate;
-        n.detectedIssuer = t.detectedIssuer; n.detectedLastFour = t.detectedLastFour; return n;
+        n.detectedIssuer = t.detectedIssuer; n.detectedLastFour = t.detectedLastFour; n.reviewed = t.reviewed; return n;
     }
 
     private int day(EditText field, String label) {

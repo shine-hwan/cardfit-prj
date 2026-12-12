@@ -124,6 +124,21 @@ public final class LedgerStore {
         return linked;
     }
 
+    /** Automatic registrations not yet confirmed by the user, newest first. */
+    public synchronized List<LedgerTransaction> unreviewed() {
+        ArrayList<LedgerTransaction> out = new ArrayList<>();
+        for (LedgerTransaction t : transactions) if (!t.reviewed) out.add(t);
+        java.util.Collections.sort(out, (a, b) -> Long.compare(b.dateMillis, a.dateMillis));
+        return out;
+    }
+
+    /** Marks the given transactions as looked at. */
+    public synchronized boolean markReviewed(java.util.Collection<String> ids) {
+        HashSet<String> set = new HashSet<>(ids); boolean changed = false;
+        for (LedgerTransaction t : transactions) if (!t.reviewed && set.contains(t.id)) { t.reviewed = true; changed = true; }
+        return !changed || persist();
+    }
+
     public synchronized boolean isIgnoredCard(String key) { return ignoredCards.contains(key); }
     public synchronized int ignoredCardCount() { return ignoredCards.size(); }
     public synchronized boolean ignoreCards(java.util.Collection<String> keys) { ignoredCards.addAll(keys); return persist(); }

@@ -66,10 +66,12 @@ public final class CardNoticeListenerService extends NotificationListenerService
 
         LedgerStore store = new LedgerStore(this);
         List<CardAccount> cards = store.cards();
-        CardAccount card = CardMatcher.matchRegistered(cards, message.sender, message.text);
+        CardAccount card = CardMatcher.resolve(cards, message.sender, message.text);
         String four = card != null && card.lastFour != null ? card.lastFour : BankNoticeParser.lastFour(message.text);
         if (card == null) {
-            if (detectedIssuer.isEmpty() || !NoticeSources.saveUnregistered(this)) return false;
+            // Every message judged a card payment is kept (문자: even when the card company is not named);
+            // the user confirms or deletes it in the 확인 list when opening the app.
+            if (!NoticeSources.saveUnregistered(this)) return false;
             if (store.isIgnoredCard(detectedIssuer + "|" + four)) return true; // Recognized, deliberately not stored.
         }
         LedgerTransaction transaction = BankNoticeParser.parseHistory(message.sender, message.text, message.time, true);
@@ -79,7 +81,8 @@ public final class CardNoticeListenerService extends NotificationListenerService
         transaction.cardId = card == null ? "" : card.id;
         transaction.detectedIssuer = detectedIssuer;
         transaction.detectedLastFour = four;
-        if (card == null) transaction.memo = "미등록 카드 · " + detectedIssuer + (four.isEmpty() ? "" : " " + four) + " · " + transaction.source;
+        transaction.reviewed = false;
+        if (card == null) transaction.memo = "미등록 카드 · " + (detectedIssuer.isEmpty() ? "카드사 미확인" : detectedIssuer) + (four.isEmpty() ? "" : " " + four) + " · " + transaction.source;
         else transaction.memo = transaction.source + " 등록";
 
         if (transaction.amount == 0 && "USD".equals(transaction.foreignCurrency)) {

@@ -23,6 +23,8 @@ public final class LedgerTransaction {
     /** Card company / last 4 digits read from the notice; kept so an unregistered card can be registered later. */
     public String detectedIssuer = "";
     public String detectedLastFour = "";
+    /** false for an automatic registration the user has not looked at yet (shown in the 확인 list at app start). */
+    public boolean reviewed = true;
 
     public static final String SOURCE_SMS_AUTO = "문자 자동";
     public static final String SOURCE_KAKAO_AUTO = "카톡 자동";
@@ -32,7 +34,7 @@ public final class LedgerTransaction {
     public boolean isAutoRegistered() { return source != null && source.endsWith(" 자동"); }
 
     /** Automatically captured approval whose card is not (yet) registered. */
-    public boolean isUnregisteredCard() { return cardId.isEmpty() && !detectedIssuer.isEmpty(); }
+    public boolean isUnregisteredCard() { return cardId.isEmpty() && (!detectedIssuer.isEmpty() || isAutoRegistered()); }
 
     /** Groups unregistered approvals of the same card: "삼성|1234" (last 4 may be empty). */
     public String unregisteredKey() { return detectedIssuer + "|" + detectedLastFour; }
@@ -42,7 +44,7 @@ public final class LedgerTransaction {
         o.put("id", id); o.put("card", cardId); o.put("merchant", merchant); o.put("memo", memo); o.put("kind", kind); o.put("amount", amount);
         o.put("date", dateMillis); o.put("months", installmentMonths); o.put("source", source); o.put("fingerprint", fingerprint);
         o.put("foreignCurrency", foreignCurrency); o.put("foreignAmount", foreignAmount); o.put("fxRate", fxRate); o.put("fxRateDate", fxRateDate);
-        o.put("detIssuer", detectedIssuer); o.put("detLast4", detectedLastFour);
+        o.put("detIssuer", detectedIssuer); o.put("detLast4", detectedLastFour); o.put("reviewed", reviewed);
         return o;
     }
 
@@ -56,6 +58,7 @@ public final class LedgerTransaction {
         t.foreignCurrency = o.optString("foreignCurrency", ""); t.foreignAmount = o.optDouble("foreignAmount", 0);
         t.fxRate = o.optDouble("fxRate", 0); t.fxRateDate = o.optString("fxRateDate", "");
         t.detectedIssuer = o.optString("detIssuer", ""); t.detectedLastFour = o.optString("detLast4", "");
+        t.reviewed = o.optBoolean("reviewed", true);
         return t;
     }
 }
