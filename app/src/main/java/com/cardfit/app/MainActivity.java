@@ -191,13 +191,23 @@ public final class MainActivity extends Activity {
     private View buildNavigation() {
         LinearLayout nav = new LinearLayout(this); nav.setOrientation(LinearLayout.HORIZONTAL); nav.setGravity(Gravity.CENTER); nav.setBackgroundColor(Color.WHITE); nav.setElevation(dp(8));
         int[] tabs = {TAB_HOME, TAB_HISTORY, TAB_MONTHLY, TAB_CARDS, TAB_SETTINGS};
-        String[] labels = {"홈", "내역", "월별", "카드", "설정"}; String[] icons = {"⌂", "▤", "▦", "▣", "⚙"};
+        String[] labels = {"홈", "내역", "월별", "카드", "설정"};
+        int[] icons = {R.drawable.ic_nav_home, R.drawable.ic_nav_history, R.drawable.ic_nav_monthly, R.drawable.ic_nav_cards, R.drawable.ic_nav_settings};
+        int[] iconsOn = {R.drawable.ic_nav_home_on, R.drawable.ic_nav_history_on, R.drawable.ic_nav_monthly_on, R.drawable.ic_nav_cards_on, R.drawable.ic_nav_settings_on};
         for (int i = 0; i < labels.length; i++) {
             final int index = tabs[i]; boolean on = tab == index;
             LinearLayout item = new LinearLayout(this); item.setOrientation(LinearLayout.VERTICAL); item.setGravity(Gravity.CENTER);
-            TextView icon = text(icons[i], 19, on ? "#6758E0" : "#9B9EAD", true); icon.setGravity(Gravity.CENTER);
+            // Icon on a soft pill when selected (vector icons tinted in code).
+            android.widget.ImageView icon = new android.widget.ImageView(this);
+            icon.setImageResource(on ? iconsOn[i] : icons[i]);
+            icon.setImageTintList(android.content.res.ColorStateList.valueOf(color(on ? "#6758E0" : "#9B9EAD")));
+            icon.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+            icon.setPadding(dp(4), dp(4), dp(4), dp(4));
+            if (on) icon.setBackground(round("#EEEAFE", 16));
+            icon.setContentDescription(labels[i]);
             TextView title = text(labels[i], 10, on ? "#6758E0" : "#9B9EAD", on); title.setGravity(Gravity.CENTER);
-            item.addView(icon, new LinearLayout.LayoutParams(-1, -2)); item.addView(title, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(56), dp(32)); iconParams.gravity = Gravity.CENTER_HORIZONTAL;
+            item.addView(icon, iconParams); item.addView(title, margin(0, 3, 0, 0));
             item.setOnClickListener(v -> {
                 if (index == TAB_MONTHLY && tab != TAB_MONTHLY) monthlyTarget = null;
                 if (index != tab) { selecting = false; selected.clear(); undoTransactions.clear(); undoIgnored.clear(); }
@@ -390,7 +400,7 @@ public final class MainActivity extends Activity {
             content.addView(importSms, margin(0, 0, 0, 8));
             Button pasteSms = button("📋  문자 붙여넣어 등록", "#E8F6F0", "#2C8D67"); pasteSms.setOnClickListener(v -> openPasteMessage());
             content.addView(pasteSms, margin(0, 0, 0, 8));
-            Button excel = button("📊  엑셀로 등록 (카드사·사용일자·가맹점·금액)", "#FFF4E5", "#B26A1C"); excel.setOnClickListener(v -> openExcelImport());
+            Button excel = button("📊  엑셀로 등록 (카드사·사용일자·가맹점·금액·할부)", "#FFF4E5", "#B26A1C"); excel.setOnClickListener(v -> openExcelImport());
             content.addView(excel, margin(0, 0, 0, 12));
         }
         if (!undoTransactions.isEmpty()) {
@@ -1607,7 +1617,8 @@ public final class MainActivity extends Activity {
 
     private void openExcelImport() {
         new AlertDialog.Builder(this).setTitle("엑셀로 등록")
-                .setMessage("엑셀(.xlsx) 또는 CSV 파일의 첫 번째 시트를 읽어요.\n\n열 순서: 카드사 · 사용일자 · 가맹점 · 금액\n"
+                .setMessage("엑셀(.xlsx) 또는 CSV 파일의 첫 번째 시트를 읽어요.\n\n열 순서: 카드사 · 사용일자 · 가맹점 · 금액 · 할부여부\n"
+                        + "· 할부여부에 숫자가 있으면 그 개월 수의 할부, 비어 있거나 0·1·일시불이면 일시불이에요.\n"
                         + "· 첫 행이 제목(카드사, 사용일자 …)이면 제목으로 열을 찾아요.\n· 금액이 음수(-3,000)면 취소로 등록돼요.\n"
                         + "· 등록 안 된 카드사는 카드로 자동 추가돼요.\n· 예전 .xls 파일은 .xlsx 또는 CSV로 저장해서 올려 주세요.")
                 .setNegativeButton("취소", null)
@@ -1644,13 +1655,13 @@ public final class MainActivity extends Activity {
         for (ExcelImporter.Row row : result.rows) {
             if (!row.ok()) { errors++; continue; }
             LedgerTransaction t = new LedgerTransaction();
-            t.kind = LedgerTransaction.EXPENSE; t.amount = row.amount; t.installmentMonths = 1;
+            t.kind = LedgerTransaction.EXPENSE; t.amount = row.amount; t.installmentMonths = row.installmentMonths;
             Calendar c = Calendar.getInstance(); c.setTimeInMillis(row.dateMillis);
             if (row.dateOnly) { c.set(Calendar.HOUR_OF_DAY, 12); c.set(Calendar.MINUTE, 0); } // 날짜만 있으면 정오로
             t.dateMillis = c.getTimeInMillis();
             t.merchant = row.merchant; t.source = "엑셀 가져오기"; t.memo = "엑셀 등록 · " + row.rawIssuer;
             t.detectedIssuer = row.issuer;
-            t.fingerprint = "excel:" + row.issuer + "|" + new SimpleDateFormat("yyyyMMddHHmm", Locale.KOREA).format(new java.util.Date(t.dateMillis)) + "|" + row.amount + "|" + row.merchant;
+            t.fingerprint = "excel:" + row.issuer + "|" + new SimpleDateFormat("yyyyMMddHHmm", Locale.KOREA).format(new java.util.Date(t.dateMillis)) + "|" + row.amount + "|" + row.merchant + "|" + row.installmentMonths;
             ArrayList<CardAccount> same = new ArrayList<>();
             for (CardAccount card : cards) if (CardMatcher.sameIssuer(card.issuer, row.issuer)) same.add(card);
             if (same.size() == 1) t.cardId = same.get(0).id;
@@ -1666,7 +1677,8 @@ public final class MainActivity extends Activity {
             String cardLabel = same.size() == 1 ? same.get(0).name : same.isEmpty() ? row.issuer + " (새 카드)" : row.issuer + " (카드 선택)";
             labels.add((duplicate ? "· " : "✔ ") + new SimpleDateFormat("M/d", Locale.KOREA).format(new java.util.Date(t.dateMillis))
                     + (row.dateOnly ? "" : " " + new SimpleDateFormat("HH:mm", Locale.KOREA).format(new java.util.Date(t.dateMillis)))
-                    + " · " + t.merchant + " · " + (t.amount < 0 ? "취소 " : "") + CardMath.won(Math.abs(t.amount)) + "\n" + cardLabel + (duplicate ? " · 이미 등록된 것 같아요" : ""));
+                    + " · " + t.merchant + " · " + (t.amount < 0 ? "취소 " : "") + CardMath.won(Math.abs(t.amount))
+                    + (t.installmentMonths > 1 ? " · " + t.installmentMonths + "개월 할부" : " · 일시불") + "\n" + cardLabel + (duplicate ? " · 이미 등록된 것 같아요" : ""));
             items.add(t); checks.add(!duplicate);
         }
         if (items.isEmpty()) {

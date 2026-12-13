@@ -20,14 +20,17 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 
 /**
- * Reads card usage rows from an Excel (.xlsx) or CSV file with the columns 카드사, 사용일자, 가맹점, 금액
- * (in that order, or in any order when the first row holds those headers). No external libraries: an .xlsx
+ * Reads card usage rows from an Excel (.xlsx) or CSV file with the columns 카드사, 사용일자, 가맹점, 금액, 할부여부
+ * (in that order, or in any order when the first row holds those headers). 할부여부 is optional: a number there
+ * (3, "3개월", "할부3") is the installment month count; empty, 0, 1 or "일시불" means a one-time payment. No external libraries: an .xlsx
  * file is a zip of XML parts. The old binary .xls format is not supported (save it as .xlsx or .csv).
  */
 public final class ExcelImporter {
     public static final class Row {
         public String issuer = "", rawIssuer = "", merchant = "", dateText = "", amountText = "";
         public long dateMillis; public long amount; public boolean dateOnly = true;
+        /** 1 = 일시불; otherwise the installment month count from the 할부여부 column. */
+        public int installmentMonths = 1;
         public int line;
         public String error = "";
         public boolean ok() { return error.isEmpty(); }
@@ -65,29 +68,32 @@ public final class ExcelImporter {
             {"카드사", "카드", "카드명", "카드회사", "issuer", "card"},
             {"사용일자", "사용일", "이용일자", "이용일", "승인일자", "승인일시", "거래일자", "거래일", "일자", "날짜", "date"},
             {"가맹점", "가맹점명", "이용가맹점", "사용처", "상호", "merchant", "store"},
-            {"금액", "사용금액", "이용금액", "승인금액", "결제금액", "amount"}};
+            {"금액", "사용금액", "이용금액", "승인금액", "결제금액", "amount"},
+            {"할부여부", "할부", "할부개월", "할부개월수", "할부기간", "할부(개월)", "결제방법", "installment", "installments"}};
 
     private static void toRows(List<List<String>> table, Result result) {
-        int[] col = {0, 1, 2, 3};
+        int[] col = {0, 1, 2, 3, 4};
         int start = 0;
         for (int r = 0; r < Math.min(10, table.size()); r++) {
-            int[] found = {-1, -1, -1, -1}; int hits = 0;
+            int[] found = {-1, -1, -1, -1, -1}; int hits = 0;
             List<String> row = table.get(r);
             for (int c = 0; c < row.size(); c++) {
                 String v = row.get(c).replaceAll("\\s+", "").toLowerCase(Locale.KOREA);
-                for (int h = 0; h < 4; h++) {
+                for (int h = 0; h < HEADERS.length; h++) {
                     if (found[h] >= 0) continue;
                     for (String name : HEADERS[h]) if (v.equals(name)) { found[h] = c; hits++; break; }
                 }
             }
             if (hits >= 3) {
-                for (int h = 0; h < 4; h++) if (found[h] >= 0) col[h] = found[h];
+                for (int h = 0; h < HEADERS.length; h++) if (found[h] >= 0) col[h] = found[h];
+                if (found[4] < 0) col[4] = -1; // Header row without a 할부 column: no installment data.
                 start = r + 1; break;
             }
         }
         for (int r = start; r < table.size(); r++) {
             List<String> cells = table.get(r);
             String issuerText = cell(cells, col[0]), dateText = cell(cells, col[1]), merchant = cell(cells, col[2]), amountText = cell(cells, col[3]);
+            String installmentText = cell(cells, col[4]);
             if (issuerText.isEmpty() && dateText.isEmpty() && merchant.isEmpty() && amountText.isEmpty()) continue;
             if (amountText.replaceAll("[^0-9]", "").isEmpty() && dateText.replaceAll("[^0-9]", "").isEmpty()) { result.skipped++; continue; } // 합계 행, 제목 행 등
             if (issuerText.trim().isEmpty() && parseDate(dateText) == null) { result.skipped++; continue; } // 합계 행
@@ -101,6 +107,7 @@ public final class ExcelImporter {
             Long amount = parseAmount(amountText);
             if (amount == null || amount == 0) row.error = row.error.isEmpty() ? "금액을 읽지 못함" : row.error + " · 금액을 읽지 못함";
             else row.amount = amount;
+            row.installmentMonths = row.amount < 0 ? 1 : parseInstallment(installmentText);
             if (row.merchant.isEmpty()) row.merchant = row.issuer.isEmpty() ? "카드 사용" : row.issuer + " 사용";
             result.rows.add(row);
         }
@@ -149,6 +156,15 @@ public final class ExcelImporter {
         }
         c.set(y, mo - 1, d, hh, mi, ss);
         return new long[]{c.getTimeInMillis(), dateOnly ? 1 : 0};
+    }
+
+    /** 할부여부: "3", "3개월", "할부 3", "03" → 3; "", "0", "1", "일시불", "N" → 1 (일시불). Capped at 60. */
+    static int parseInstallment(String text) {
+        if (text == null) return 1;
+        String digits = text.replaceAll("\\.0+$", "").replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return 1;
+        try { int n = Integer.parseInt(digits.length() > 3 ? digits.substring(0, 3) : digits); return n <= 1 ? 1 : Math.min(60, n); }
+        catch (NumberFormatException e) { return 1; }
     }
 
     /** "12,000", "12,000원", "₩12000", "-3,000", "(3,000)" → won; null when not a number. */
