@@ -47,19 +47,22 @@ public final class CardNoticeListenerService extends NotificationListenerService
     private boolean handle(IncomingMessage message, String channel) {
         if (message.text.isEmpty()) return false;
         // Cheap text checks first: with KakaoTalk / app notifications many unrelated notices arrive.
-        if (!BankNoticeParser.isCardApprovalOrCancellation(message.sender, message.text)) return false;
+        boolean simpleRule = BankNoticeParser.isSimpleCardNotice(message.sender, message.text);
+        if (!simpleRule && !BankNoticeParser.isCardApprovalOrCancellation(message.sender, message.text)) return false;
         String body = message.sender + "\n" + message.text;
         String detectedIssuer = BankNoticeParser.issuer(message.text);
         if (detectedIssuer.isEmpty() || !BankNoticeParser.issuerNearStart(message.text, detectedIssuer)) {
             detectedIssuer = BankNoticeParser.issuer(body);
             if (!BankNoticeParser.issuerNearStart(body, detectedIssuer)) detectedIssuer = "";
         }
+        if (detectedIssuer.isEmpty()) detectedIssuer = BankNoticeParser.issuer(body); // Named anywhere (simple rule).
         if (NoticeSources.KAKAO.equals(channel)) {
             // KakaoTalk carries private chats too: only 알림톡 whose chat title is a card company / bank.
             String title = message.sender.toLowerCase(Locale.KOREA);
             boolean financeChannel = title.contains("카드") || title.contains("은행") || title.contains("뱅크")
                     || title.contains("card") || title.contains("bank") || title.contains("페이");
-            if (BankNoticeParser.issuer(message.sender).isEmpty() || !financeChannel) return false;
+            boolean fromCardChannel = !BankNoticeParser.issuer(message.sender).isEmpty() && financeChannel;
+            if (!fromCardChannel && !simpleRule) return false;
         } else if (!NoticeSources.SMS.equals(channel) && detectedIssuer.isEmpty()) {
             return false; // Other apps: the card company must be named at the start.
         }
@@ -67,12 +70,15 @@ public final class CardNoticeListenerService extends NotificationListenerService
         LedgerStore store = new LedgerStore(this);
         List<CardAccount> cards = store.cards();
         CardAccount card = CardMatcher.resolve(cards, message.sender, message.text);
-        String four = card != null && card.lastFour != null ? card.lastFour : BankNoticeParser.lastFour(message.text);
+        String four = card != null ? CardMatcher.cardFour(card) : BankNoticeParser.lastFour(message.text);
+        if (four.isEmpty()) four = CardMatcher.shownFour(message.text); // e.g. "1*3*" for unregistered cards
         if (card == null) {
             // Every message judged a card payment is kept (문자: even when the card company is not named);
             // the user confirms or deletes it in the 확인 list when opening the app.
             if (!NoticeSources.saveUnregistered(this)) return false;
             if (store.isIgnoredCard(detectedIssuer + "|" + four)) return true; // Recognized, deliberately not stored.
+            // Unregistered card: add it as a card (카드사 + 끝 4자리 from the notice) so its payments are tracked.
+            if (NoticeSources.autoAddCards(this)) card = store.autoCard(detectedIssuer, four);
         }
         LedgerTransaction transaction = BankNoticeParser.parseHistory(message.sender, message.text, message.time, true);
         // Unsupported formats are not stored: the user can share the message to CardFit instead (see README).

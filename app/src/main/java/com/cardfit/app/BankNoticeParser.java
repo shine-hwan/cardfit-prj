@@ -57,6 +57,20 @@ public final class BankNoticeParser {
         return cardMarker || currencyMarker;
     }
 
+    /**
+     * Auto-registration rule for 문자 · 카톡 · 앱 알림: a Korean card company name anywhere ("삼성", "삼성카드",
+     * "롯데", "KB국민" …), the word 승인 / 승인취소 / 취소, and a won or dollar amount. Only one-time codes and
+     * declined approvals are excluded. The user confirms or deletes the result in the 확인 list.
+     */
+    public static boolean isSimpleCardNotice(String sender, String body) {
+        String raw = normalize(join(sender, body)).toLowerCase(Locale.KOREA);
+        String compact = raw.replaceAll("\\s+", "");
+        if (hardReject(compact, raw)) return false;
+        if (issuer(raw).isEmpty()) return false;
+        if (!compact.contains("승인") && !compact.contains("취소")) return false;
+        return WON.matcher(raw).find() || USD.matcher(raw).find();
+    }
+
     /** Monthly inbox import: approval/cancellation-like messages are listed first for user review. */
     public static boolean isMonthlyCardApprovalCandidate(String sender, String body) {
         String raw = normalize(join(sender, body)).toLowerCase(Locale.KOREA);
@@ -92,7 +106,8 @@ public final class BankNoticeParser {
         String compact = lower.replaceAll("\\s+", "");
         if (hardReject(compact, lower)) return null;
 
-        boolean approval = approvalWord(compact, lower);
+        boolean approval = approvalWord(compact, lower)
+                || ((compact.contains("승인") || compact.contains("취소")) && !issuer(lower).isEmpty());
         boolean cardMarker = compact.contains("카드") || compact.contains("체크") || !issuer(lower).isEmpty();
         boolean useWord = compact.contains("결제") || compact.contains("사용") || compact.contains("이용");
         boolean foreignFormat = compact.contains("해외") || USD.matcher(raw).find();
@@ -119,7 +134,8 @@ public final class BankNoticeParser {
         if (amount <= 0 && foreignAmount <= 0) return null;
         if (amount > 100_000_000L) return null; // Not a single card approval; probably an account number or total.
 
-        boolean cancelled = STANDALONE_CANCEL.matcher(raw).find() || lower.contains("cancel") || lower.contains("reversal");
+        boolean cancelled = STANDALONE_CANCEL.matcher(raw).find() || compact.contains("취소되") || compact.contains("취소완료")
+                || lower.contains("cancel") || lower.contains("reversal");
 
         int months = 1;
         if (!cancelled && !compact.contains("일시불")) {

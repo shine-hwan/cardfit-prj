@@ -36,6 +36,10 @@ public final class NoticeSources {
     public static boolean saveUnregistered(Context context) { return prefs(context).getBoolean(KEY_SAVE_UNREGISTERED, true); }
     public static void setSaveUnregistered(Context context, boolean on) { prefs(context).edit().putBoolean(KEY_SAVE_UNREGISTERED, on).apply(); }
 
+    /** Add a card automatically for approvals of an unregistered card (카드사 + 끝 4자리 from the notice). */
+    public static boolean autoAddCards(Context context) { return prefs(context).getBoolean("auto_add_cards", true); }
+    public static void setAutoAddCards(Context context, boolean on) { prefs(context).edit().putBoolean("auto_add_cards", on).apply(); }
+
     private static boolean defaultOn(String channel) { return !OTHER.equals(channel); }
 
     private static SharedPreferences prefs(Context context) {

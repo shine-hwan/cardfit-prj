@@ -107,7 +107,7 @@ public final class LedgerStore {
      */
     public synchronized int assignUnregistered(CardAccount card) {
         if (card == null || card.issuer == null || card.issuer.trim().isEmpty()) return 0;
-        String four = card.lastFour == null ? "" : card.lastFour.replaceAll("\\D", "");
+        String four = CardMatcher.cardFour(card);
         String canonical = BankNoticeParser.issuer(card.issuer);
         if (canonical.isEmpty()) canonical = card.issuer.trim();
         int sameIssuerCards = 0;
@@ -115,7 +115,7 @@ public final class LedgerStore {
         int linked = 0;
         for (LedgerTransaction t : transactions) {
             if (!t.isUnregisteredCard() || !CardMatcher.sameIssuer(card.issuer, t.detectedIssuer)) continue;
-            boolean digits = !four.isEmpty() && four.equals(t.detectedLastFour);
+            boolean digits = !four.isEmpty() && (four.equals(t.detectedLastFour) || CardMatcher.compatible(four, t.detectedLastFour));
             boolean noDigits = t.detectedLastFour.isEmpty() && sameIssuerCards <= 1;
             if (digits || noDigits) { t.cardId = card.id; linked++; }
         }
@@ -137,6 +137,69 @@ public final class LedgerStore {
         HashSet<String> set = new HashSet<>(ids); boolean changed = false;
         for (LedgerTransaction t : transactions) if (!t.reviewed && set.contains(t.id)) { t.reviewed = true; changed = true; }
         return !changed || persist();
+    }
+
+    /**
+     * The card for an approval of a card company / number that is not registered: an existing card of that company
+     * whose 끝 4자리 agrees (or, without digits, the company's only card / its card without digits), otherwise a new
+     * card added automatically ("자동 추가", limit not set). Returns null when the company is unknown or saving fails.
+     */
+    public synchronized CardAccount autoCard(String issuer, String four) {
+        CardAccount card = findOrCreateAutoCard(issuer, four);
+        if (card != null && card.autoCreated && !cards.contains(card)) { cards.add(card); if (!persist()) { cards.remove(card); return null; } }
+        return card;
+    }
+
+    private CardAccount findOrCreateAutoCard(String issuer, String four) {
+        if (issuer == null || issuer.trim().isEmpty()) return null;
+        CardAccount probe = new CardAccount(); probe.lastFour = four == null ? "" : four;
+        String f = CardMatcher.cardFour(probe);
+        CardAccount withoutDigits = null; int sameCompany = 0; CardAccount only = null;
+        for (CardAccount c : cards) {
+            if (!CardMatcher.sameIssuer(c.issuer, issuer)) continue;
+            sameCompany++; only = c;
+            String cf = CardMatcher.cardFour(c);
+            if (!f.isEmpty() && !cf.isEmpty() && (cf.equals(f) || CardMatcher.compatible(cf, f))) return c;
+            if (cf.isEmpty()) withoutDigits = c;
+        }
+        if (f.isEmpty()) {
+            if (withoutDigits != null) return withoutDigits;
+            if (sameCompany == 1) return only;
+        }
+        CardAccount card = new CardAccount();
+        card.issuer = issuer;
+        card.name = issuer + (issuer.endsWith("뱅크") ? " 카드" : "카드") + (f.isEmpty() ? "" : " " + f);
+        card.lastFour = f;
+        card.autoCreated = true;
+        return card;
+    }
+
+    /** Links every stored unregistered approval with a known card company to a card, adding cards as needed. */
+    public synchronized int adoptUnregistered() {
+        int linked = 0; boolean added = false;
+        for (LedgerTransaction t : transactions) {
+            if (!t.cardId.isEmpty() || t.detectedIssuer.isEmpty() || ignoredCards.contains(t.unregisteredKey())) continue;
+            CardAccount card = findOrCreateAutoCard(t.detectedIssuer, t.detectedLastFour);
+            if (card == null) continue;
+            if (!cards.contains(card)) { cards.add(card); added = true; }
+            t.cardId = card.id; linked++;
+        }
+        if ((linked > 0 || added) && !persist()) return 0;
+        return linked;
+    }
+
+    /** Removes automatically added cards that no longer have any transaction (e.g. all deleted as not payments). */
+    public synchronized int pruneEmptyAutoCards() {
+        int removed = 0;
+        for (int i = cards.size() - 1; i >= 0; i--) {
+            CardAccount c = cards.get(i);
+            if (!c.autoCreated) continue;
+            boolean used = false;
+            for (LedgerTransaction t : transactions) if (t.cardId.equals(c.id)) { used = true; break; }
+            if (!used) { cards.remove(i); removed++; }
+        }
+        if (removed > 0) persist();
+        return removed;
     }
 
     public synchronized boolean isIgnoredCard(String key) { return ignoredCards.contains(key); }
