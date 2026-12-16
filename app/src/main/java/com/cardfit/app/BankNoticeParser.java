@@ -18,17 +18,24 @@ import java.util.regex.Pattern;
  */
 public final class BankNoticeParser {
     private static final Pattern WON = Pattern.compile(
-            "(?:₩|￦|KRW)\\s*([0-9][0-9,]*)|([0-9][0-9,]*)\\s*(?:원(?!화)|KRW)", Pattern.CASE_INSENSITIVE);
+            "(?:₩|￦|KRW)\\s*[-−]?\\s*([0-9][0-9,]*)|([0-9][0-9,]*)\\s*(?:원(?!화)|KRW)", Pattern.CASE_INSENSITIVE);
     private static final Pattern LABELLED_AMOUNT = Pattern.compile("(?:승인\\s*금액|결제\\s*금액|이용\\s*금액|금액)\\s*[:：=]?\\s*([0-9][0-9,]*)");
     private static final Pattern USD = Pattern.compile(
-            "(?:US\\$|USD|\\$)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)|([0-9][0-9,]*(?:\\.[0-9]{1,2})?)\\s*(?:USD|US\\$|달러)", Pattern.CASE_INSENSITIVE);
+            "(?:US\\$|USD|\\$)\\s*[-−]?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)|([0-9][0-9,]*(?:\\.[0-9]{1,2})?)\\s*(?:USD|US\\$|달러)", Pattern.CASE_INSENSITIVE);
     private static final Pattern INSTALLMENT = Pattern.compile("(?<!\\d)(\\d{1,2})\\s*개월|할부\\s*\\(?\\s*(\\d{1,2})(?!\\d)");
     private static final Pattern MASKED_LAST4 = Pattern.compile("(?:[*＊]{2,}|[xXＸ]{2,}|끝\\s*자리?\\s*|\\()\\s*(\\d{4})(?!\\d)");
     private static final Pattern MONTH_DAY_TIME = Pattern.compile("(?<!\\d)(\\d{1,2})\\s*[/.\\-월]\\s*(\\d{1,2})\\s*일?\\s+(\\d{1,2}):(\\d{2})(?!\\d)");
     private static final Pattern TIME = Pattern.compile("(?<!\\d)\\d{1,2}:\\d{2}(?::\\d{2})?(?!\\d)");
     private static final Pattern DATE_LIKE = Pattern.compile("(?<!\\d)\\d{1,2}\\s*[/.\\-월]\\s*\\d{1,2}\\s*일?(?!\\d)");
+    /**
+     * Any "취소" (승인취소, 매입취소, 부분취소, 취소되었습니다, 결제가 취소, standalone 취소 ...) except guidance text
+     * such as "취소 시", "취소하시려면", "취소 가능", "취소 문의", "취소수수료".
+     */
     private static final Pattern STANDALONE_CANCEL = Pattern.compile(
-            "승인\\s*취소|취소\\s*승인|매출\\s*취소|결제\\s*취소|구매\\s*취소|취소\\s*(?:완료|처리|접수)|(?<![가-힣])취소(?![가-힣])");
+            "취소(?!\\s*(?:시(?![작])|하시|하실|하려|하고|요청|방법|가능|불가|문의|규정|수수료|기한|신청|및|또는|안내\\s*드))");
+    /** A minus sign by the amount ("-10,000원", "KRW-39,990", "USD-12.99") also marks a cancellation/refund. */
+    private static final Pattern NEGATIVE_AMOUNT = Pattern.compile(
+            "(?<![0-9A-Za-z])[-−]\\s*(?:₩|￦|KRW|USD|US\\$|\\$)?\\s*[0-9]|(?:₩|￦|KRW|USD|US\\$|\\$)\\s*[-−]\\s*[0-9]", Pattern.CASE_INSENSITIVE);
     /** Words that, right before an amount, mean the number is a running total or limit rather than this purchase. */
     private static final Pattern NON_PURCHASE_PREFIX = Pattern.compile("(?:누적|잔여|잔액|한도|합계|총액|총|가능|포인트|적립|할인|캐시백|결제예정|청구)\\s*(?:금액|액)?\\s*[:：]?\\s*$");
     private static final Pattern SPACE = Pattern.compile("[ \\t\\u00A0\\u3000]+");
@@ -134,7 +141,8 @@ public final class BankNoticeParser {
         if (amount <= 0 && foreignAmount <= 0) return null;
         if (amount > 100_000_000L) return null; // Not a single card approval; probably an account number or total.
 
-        boolean cancelled = STANDALONE_CANCEL.matcher(raw).find() || compact.contains("취소되") || compact.contains("취소완료")
+        boolean cancelled = STANDALONE_CANCEL.matcher(raw).find() || NEGATIVE_AMOUNT.matcher(raw).find()
+                || compact.contains("취소되") || compact.contains("취소완료")
                 || lower.contains("cancel") || lower.contains("reversal");
 
         int months = 1;
@@ -155,6 +163,7 @@ public final class BankNoticeParser {
         t.dateMillis = dateFromBody(raw, base);
         t.memo = "문자 승인 자동 등록";
         t.merchant = merchantFrom(raw, selected.start(), selected.end());
+        if (cancelled && "카드 결제".equals(t.merchant)) t.merchant = "카드 취소";
         t.fingerprint = contentFingerprint(t, lastFour(raw));
         return t;
     }
@@ -255,7 +264,7 @@ public final class BankNoticeParser {
     }
 
     private static boolean approvalWord(String compact, String lower) {
-        return compact.contains("승인") || STANDALONE_CANCEL.matcher(compact).find() || compact.contains("일시불")
+        return compact.contains("승인") || STANDALONE_CANCEL.matcher(lower).find() || compact.contains("일시불")
                 || compact.matches(".*할부\\(?\\d{1,2}.*") || compact.matches(".*\\d{1,2}개월.*(?:카드|승인).*")
                 || lower.contains("authorization") || lower.contains("approved") || lower.contains("purchase")
                 || lower.contains("cancellation") || lower.contains("cancelled") || lower.contains("reversal");
